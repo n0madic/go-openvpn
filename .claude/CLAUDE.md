@@ -47,7 +47,9 @@ make clean                 # also wipe ./pki
 ```
 
 `make test` runs two invocations sequentially:
-1. `test/integration/` (core library, 5 tests)
+1. `test/integration/` (core library; runs against three servers — tls-crypt
+   on UDP/1194, tls-auth with server key-direction 0 on 1196, tls-auth with
+   server key-direction 1 on 1197 so a client `key-direction 0` is covered)
 2. `cmd/openvpn2socks/` (SOCKS5 daemon, 5 e2e tests) — also the end-to-end
    coverage of the pkg/netstack adapter over go-tun2net (the userspace TCP/IP
    stack itself is tested upstream in go-tun2net).

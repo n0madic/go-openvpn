@@ -93,6 +93,8 @@ through the SOCKS5 proxy).
 |---|---|
 | `TestRealHandshakeUDP` | Hard reset → TLS 1.3 → KEY_METHOD 2 → PUSH_REPLY → EKM derivation all work against the real OpenVPN server |
 | `TestRealHandshakeTLSAuth` | Same handshake + ICMP data path against the **tls-auth** server (UDP/1196, HMAC-only control channel, SHA1 default, client `key-direction 1`) — proves the swap_hmac wire order and digest-size HMAC key interoperate with real OpenVPN |
+| `TestRealTLSAuthKeyDirectionNormal` | Client `key-direction 0` (Normal) against the **tls-auth** server whose own direction is 1 (UDP/1197) — an explicit Normal client can complete the handshake and ping the gateway |
+| `TestRealTLSAuthKeyDirectionMismatchFails` | Negative control: the wrong orientation (Normal vs the direction-0 server, Inverse or unset vs the direction-1 server) fails the handshake, so the direction is honoured rather than ignored |
 | `TestRealCipherNegotiation` | NCP: client pins AES-256-GCM / CHACHA20-POLY1305 / AES-128-GCM in turn, server agrees |
 | `TestRealPingGateway` | Full data path: AEAD seal/open round-trip via the actual TUN device + container kernel ICMP responder |
 | `TestRealExitNotify` | `Client.Close()` makes the server log `CC-EEN exit message received by peer` (explicit-exit-notify is reaching the wire) |
@@ -135,6 +137,12 @@ service): identical otherwise, but the control channel is HMAC-only with
 `tls-auth … 0` (server key-direction 0) and **no** `auth` directive, so it uses
 OpenVPN's SHA1 default — matching providers that omit `auth`. Exercised by
 `TestRealHandshakeTLSAuth`.
+
+`server-tlsauth-normal.conf` — the same tls-auth server on UDP/1197
+(`openvpn-tlsauth-normal` service) but with `tls-auth … 1` (server
+key-direction 1), so the matching client orientation is 0 / Normal. Exercised
+by `TestRealTLSAuthKeyDirectionNormal` and, as the mismatch targets, by
+`TestRealTLSAuthKeyDirectionMismatchFails`.
 
 ## PKI structure
 

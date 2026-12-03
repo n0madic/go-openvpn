@@ -1,10 +1,13 @@
 # docker compose v2 file for the OpenVPN 2.6 integration-test servers.
 #
-# Two openvpn servers share the same image:
+# Three openvpn servers share the same image:
 #   - openvpn         — mTLS + tls-crypt v1 on UDP/1194 (the primary server
 #                       used by the core, netstack and socks5 suites)
-#   - openvpn-tlsauth — mTLS + tls-auth (HMAC-only) on UDP/1196 (exercises the
-#                       tls-auth control channel)
+#   - openvpn-tlsauth — mTLS + tls-auth (HMAC-only) on UDP/1196, server
+#                       key-direction 0 (exercises the tls-auth control
+#                       channel; the standard client uses 1 / Inverse)
+#   - openvpn-tlsauth-normal — same, but server key-direction 1 on UDP/1197, so
+#                       the client must use key-direction 0 / Normal
 # Each container needs /dev/net/tun and NET_ADMIN to bring up its tun0
 # interface. On Docker Desktop for macOS, the embedded Linux VM provides tun.
 services:
@@ -45,6 +48,29 @@ services:
     volumes:
       - ./pki:/etc/openvpn/pki:ro
       - ./server-tlsauth.conf:/etc/openvpn/server-tlsauth.conf:ro
+    restart: "no"
+    healthcheck:
+      test: ["CMD-SHELL", "test -e /dev/net/tun"]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+
+  openvpn-tlsauth-normal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: go-openvpn-test-server-tlsauth-normal
+    environment:
+      - OVPN_CONFIG=/etc/openvpn/server-tlsauth-normal.conf
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "1197:1197/udp"
+    volumes:
+      - ./pki:/etc/openvpn/pki:ro
+      - ./server-tlsauth-normal.conf:/etc/openvpn/server-tlsauth-normal.conf:ro
     restart: "no"
     healthcheck:
       test: ["CMD-SHELL", "test -e /dev/net/tun"]
