@@ -374,6 +374,19 @@ func TestPublicPushReplyProjection(t *testing.T) {
 	}
 }
 
+// TestPublicPushReplyPreservesNilSlices verifies that absent options stay nil
+// (not empty non-nil slices), so callers can keep telling "not pushed" apart
+// from "pushed empty".
+func TestPublicPushReplyPreservesNilSlices(t *testing.T) {
+	t.Parallel()
+
+	got := publicPushReply(proto.PushReply{})
+	if got.Routes != nil || got.Routes6 != nil || got.DNS != nil {
+		t.Fatalf("nil source slices became non-nil: Routes=%#v Routes6=%#v DNS=%#v",
+			got.Routes, got.Routes6, got.DNS)
+	}
+}
+
 // TestPublicPushReplyDetachedFromSource verifies that mutating any slice of a
 // returned snapshot leaves the internal (session-owned) value — and therefore
 // every later snapshot — unchanged.
