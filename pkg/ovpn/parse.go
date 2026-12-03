@@ -434,7 +434,8 @@ func (s *parseState) warn(line int, directive, reason string) {
 // the userspace client cannot implement when strict parsing is enabled.
 func (s *parseState) ignoreDirective(name string, line int, reason string) error {
 	if s.opt.StrictDirectives {
-		return fmt.Errorf("line %d: directive %q is not supported in strict mode: %s", line, name, reason)
+		// handleDirective's caller prefixes "line N (name):", so omit both here.
+		return fmt.Errorf("not supported in strict mode: %s", reason)
 	}
 	s.warn(line, name, reason)
 	return nil
@@ -461,12 +462,12 @@ func (s *parseState) handleInline(name string, content []byte, line int) error {
 		// Connection blocks describe alternative endpoints; we currently rely
 		// on remote directives in the outer scope.
 		if s.opt.StrictDirectives {
-			return fmt.Errorf("line %d: inline connection blocks are not supported in strict mode", line)
+			return errors.New("inline connection blocks are not supported in strict mode")
 		}
 		s.warn(line, name, "ignored inline connection block")
 	default:
 		if s.opt.StrictDirectives {
-			return fmt.Errorf("line %d: unsupported inline block <%s>", line, name)
+			return fmt.Errorf("unsupported inline block <%s>", name)
 		}
 		s.warn(line, name, "ignored unknown inline block")
 	}
@@ -639,7 +640,7 @@ func (s *parseState) handleDirective(name string, args []string, line int) error
 
 	default:
 		if s.opt.StrictDirectives {
-			return fmt.Errorf("line %d: unknown directive %q", line, name)
+			return errors.New("unknown directive")
 		}
 		s.warn(line, name, "ignored unknown directive")
 	}

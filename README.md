@@ -112,13 +112,49 @@ blocks and caller-supplied credentials remain supported. `key-direction`, the
 honored. For tls-auth, `key-direction 0` selects Normal and `1` selects
 Inverse; omission keeps the historical Inverse client default (the public
 `Config` API uses `KeyDirectionSet` to tell an explicit `0` from the zero
-value). Multiple `remote` lines
-are exposed via `p.Remotes` (`remote-random` is honored; pass
+value). Multiple `remote` lines are exposed via `p.Remotes` (`remote-random` is honored; pass
 `ParseOptions.PickRemote` for custom selection). Legacy directives that conflict
 with the library's policy — `comp-lzo`, `compress lz4`, `dev tap`, non-AEAD
 `cipher` — return an error rather than silently going wrong; `cipher none` is
 tolerated (dropped — AEAD is negotiated via NCP) and comfort directives
 (`persist-key`, `nobind`, …) are accepted as no-ops.
+
+#### Parsing untrusted profiles
+
+By default the parser is permissive and trusts the profile: it follows file
+references (including `auth-user-pass <file>`) and warns about, rather than
+fails on, directives it does not implement. Services that accept profiles from
+users can tighten both, independently:
+
+- `ParseOptions.InlineOnly` rejects every external file reference (`ca`,
+  `cert`, `key`, `tls-auth`, `tls-crypt`, `auth-user-pass <file>`; any path
+  form), so a profile cannot make the process read host files or turn a local
+  credentials file into login data sent to the profile's server. Inline blocks
+  and the caller's `Username`/`Password` keep working.
+- `ParseOptions.StrictDirectives` turns the "ignored" warnings into errors of
+  the form `line N (directive): not supported in strict mode: ...`, so a
+  profile cannot silently run with different routing, TLS or transport
+  semantics than it declares. Directives fall into four classes (the
+  `handleDirective` switch in `pkg/ovpn/parse.go` is the authoritative list):
+  - *implemented*: honored (`remote`, `proto`, `cipher`, `ca`/`cert`/`key`,
+    `tls-auth`/`tls-crypt`, `key-direction`, `verify-x509-name`, `reneg-sec`,
+    `setenv UV_*`, `dev tun`, ...);
+  - *safe no-ops*, accepted in both modes: `client`, `tls-client`, `pull`,
+    `persist-key`, `persist-tun`, `script-security`, `mute`,
+    `mute-replay-warnings`, `verb`, `auth-nocache`, `nobind`,
+    `explicit-exit-notify`;
+  - *not implemented*, a warning by default and an error in strict mode:
+    client-side routing and redirect options (`route`, `redirect-gateway`,
+    `nopull`), socket binding (`local`, `lport`, `rport`), `tls-cipher`,
+    byte/packet renegotiation, client-side keepalive/timing and `topology`
+    overrides (the server's PUSH_REPLY decides), and similar;
+  - *unknown*, including unknown `<inline>` blocks and `<connection>`: ignored
+    with a warning by default, an error in strict mode.
+
+  Directives the library's policy forbids (`comp-lzo`, `compress`, `dev tap`,
+  static-key `<secret>` blocks, non-AEAD `cipher`) fail in both modes. Strict
+  mode is deliberately narrow: ordinary provider profiles that carry options
+  such as `resolv-retry` or `keepalive` need the default mode.
 
 ### Userspace TCP/IP via gVisor netstack
 
@@ -320,8 +356,3 @@ Practical implications:
 
 Versions of this project obtained before the switch to MPL-2.0 remain
 available under the AGPL-3.0-or-later terms they were distributed with.
-
-
-## Strict profile parsing
-
-The parser remains permissive by default for compatibility with provider-generated profiles. Applications that need deterministic validation can set ParseOptions.StrictDirectives. Strict mode rejects unknown directives, unsupported options that would otherwise be ignored (including local route, redirect, socket-binding, and TLS-cipher restrictions), and unknown inline blocks. Explicitly classified client-side no-ops remain accepted. Unsupported options are reported with their source line so callers can show actionable validation errors.
