@@ -1,0 +1,105 @@
+name: CI
+
+# The repository holds four independent Go modules (see go.mod files); a single
+# `go test ./...` at the root covers only the first one. Each module therefore
+# gets its own matrix leg, built with the exact Go version its go.mod declares.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a run on the default branch; only supersede stale PR runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  modules:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core (root + pkg/ovpn + internal)
+            dir: .
+          - name: pkg/netstack
+            dir: pkg/netstack
+          - name: cmd/openvpn2socks
+            dir: cmd/openvpn2socks
+          - name: examples/netstack-http
+            dir: examples/netstack-http
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          # The module's own `go` directive, so every module is built with a
+          # toolchain it is declared compatible with. The module/build cache is
+          # only an accelerator: every step below always runs.
+          go-version-file: ${{ matrix.dir }}/go.mod
+          cache-dependency-path: ${{ matrix.dir }}/go.sum
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go test -race
+        run: go test -race -count=1 ./...
+
+  # Real OpenVPN 2.6 servers in Docker (tls-crypt + tls-auth), exercised by the
+  # core library tests and the openvpn2socks end-to-end tests. See
+  # test/integration/README.md.
+  integration:
+    name: integration (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: test/integration
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          # The integration tests span the root module and cmd/openvpn2socks;
+          # use the newer of the two go directives.
+          go-version-file: cmd/openvpn2socks/go.mod
+          cache-dependency-path: |
+            go.sum
+            cmd/openvpn2socks/go.sum
+
+      - name: Generate PKI and start the OpenVPN servers
+        run: make up
+
+      # `make test` waits for both servers to log "Initialization Sequence
+      # Completed" before running the two integration suites.
+      - name: Run integration tests
+        run: make test
+
+      - name: Server logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop and remove the servers
+        if: always()
+        run: make down

@@ -5,6 +5,7 @@ package openvpn
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -317,5 +318,125 @@ func TestFireHooksForSkipsSupersededAndClosed(t *testing.T) {
 	c.fireHooksFor(newS)
 	if calls != 1 {
 		t.Fatalf("closed client dispatched hooks: calls=%d, want 1", calls)
+	}
+}
+
+// testPushReplyText is a dual-stack PUSH_REPLY with two entries in every
+// slice-valued option, so a mutation test has a distinct element to corrupt.
+const testPushReplyText = "PUSH_REPLY,route 10.9.0.0 255.255.0.0,route 10.10.0.0 255.255.0.0," +
+	"route-ipv6 2001:db8:1::/64,route-ipv6 2001:db8:2::/64," +
+	"dhcp-option DNS 10.8.0.1,dhcp-option DNS 10.8.0.2," +
+	"ifconfig 10.8.0.6 10.8.0.5,ifconfig-ipv6 fd00::2/64 fd00::1," +
+	"tun-mtu 1500,cipher AES-256-GCM,peer-id 7,ping 10,ping-restart 60,topology net30"
+
+func mustParseTestPushReply(t *testing.T) proto.PushReply {
+	t.Helper()
+	pr, err := proto.ParsePushReply(testPushReplyText)
+	if err != nil {
+		t.Fatalf("ParsePushReply: %v", err)
+	}
+	return pr
+}
+
+// TestPublicPushReplyProjection verifies that every field of the internal
+// PUSH_REPLY — in particular the IPv4 point-to-point peer (RemoteIP) that the
+// public type used to drop — reaches the public snapshot.
+func TestPublicPushReplyProjection(t *testing.T) {
+	t.Parallel()
+
+	src := mustParseTestPushReply(t)
+	got := publicPushReply(src)
+
+	if want := netip.MustParseAddr("10.8.0.6"); got.LocalIP != want {
+		t.Errorf("LocalIP = %v, want %v", got.LocalIP, want)
+	}
+	if want := netip.MustParseAddr("10.8.0.5"); got.RemoteIP != want {
+		t.Errorf("RemoteIP = %v, want %v", got.RemoteIP, want)
+	}
+	if want := netip.MustParsePrefix("fd00::2/64"); got.LocalIP6 != want {
+		t.Errorf("LocalIP6 = %v, want %v", got.LocalIP6, want)
+	}
+	if want := netip.MustParseAddr("fd00::1"); got.RemoteIP6 != want {
+		t.Errorf("RemoteIP6 = %v, want %v", got.RemoteIP6, want)
+	}
+	if got.MTU != 1500 || got.Cipher != "AES-256-GCM" || got.PeerID != 7 ||
+		got.PingInterval != 10*time.Second || got.PingRestart != 60*time.Second ||
+		got.Topology != "net30" {
+		t.Errorf("scalar fields not preserved: %+v", got)
+	}
+	if !slices.Equal(got.Routes, src.Routes) || !slices.Equal(got.Routes6, src.Routes6) ||
+		!slices.Equal(got.DNS, src.DNS) {
+		t.Errorf("slice fields differ from source: got %+v, src %+v", got, src)
+	}
+	if len(got.Routes) != 2 || len(got.Routes6) != 2 || len(got.DNS) != 2 {
+		t.Errorf("fixture should yield 2 entries per slice, got %d/%d/%d",
+			len(got.Routes), len(got.Routes6), len(got.DNS))
+	}
+}
+
+// TestPublicPushReplyDetachedFromSource verifies that mutating any slice of a
+// returned snapshot leaves the internal (session-owned) value — and therefore
+// every later snapshot — unchanged.
+func TestPublicPushReplyDetachedFromSource(t *testing.T) {
+	t.Parallel()
+
+	src := mustParseTestPushReply(t)
+	pristine := mustParseTestPushReply(t)
+
+	snap := publicPushReply(src)
+	snap.Routes[0] = netip.MustParsePrefix("192.0.2.0/24")
+	snap.Routes6[0] = netip.MustParsePrefix("2001:db8:ffff::/48")
+	snap.DNS[0] = netip.MustParseAddr("192.0.2.53")
+	snap.Routes = append(snap.Routes[:1], snap.Routes[2:]...)
+
+	if !slices.Equal(src.Routes, pristine.Routes) {
+		t.Errorf("source Routes mutated: %v, want %v", src.Routes, pristine.Routes)
+	}
+	if !slices.Equal(src.Routes6, pristine.Routes6) {
+		t.Errorf("source Routes6 mutated: %v, want %v", src.Routes6, pristine.Routes6)
+	}
+	if !slices.Equal(src.DNS, pristine.DNS) {
+		t.Errorf("source DNS mutated: %v, want %v", src.DNS, pristine.DNS)
+	}
+
+	again := publicPushReply(src)
+	if !slices.Equal(again.Routes, pristine.Routes) ||
+		!slices.Equal(again.Routes6, pristine.Routes6) ||
+		!slices.Equal(again.DNS, pristine.DNS) {
+		t.Errorf("subsequent snapshot affected by earlier mutation: %+v", again)
+	}
+}
+
+// TestFireOnReconnectIsolatesHooks verifies that a hook mutating its
+// PushReply slices cannot change what the next hook, or the caller's own
+// value, observes.
+func TestFireOnReconnectIsolatesHooks(t *testing.T) {
+	t.Parallel()
+
+	dns := []netip.Addr{netip.MustParseAddr("10.8.0.1")}
+	routes := []netip.Prefix{netip.MustParsePrefix("10.9.0.0/16")}
+	routes6 := []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")}
+	orig := PushReply{DNS: dns, Routes: routes, Routes6: routes6}
+
+	c := &Client{}
+	c.OnReconnect(func(pr PushReply) {
+		pr.DNS[0] = netip.MustParseAddr("192.0.2.53")
+		pr.Routes[0] = netip.MustParsePrefix("192.0.2.0/24")
+		pr.Routes6[0] = netip.MustParsePrefix("2001:db8:ffff::/48")
+	})
+	var seen PushReply
+	c.OnReconnect(func(pr PushReply) { seen = pr })
+
+	c.FireOnReconnect(orig)
+
+	if seen.DNS[0] != netip.MustParseAddr("10.8.0.1") ||
+		seen.Routes[0] != netip.MustParsePrefix("10.9.0.0/16") ||
+		seen.Routes6[0] != netip.MustParsePrefix("2001:db8:1::/64") {
+		t.Errorf("second hook saw the first hook's mutations: %+v", seen)
+	}
+	if orig.DNS[0] != netip.MustParseAddr("10.8.0.1") ||
+		orig.Routes[0] != netip.MustParsePrefix("10.9.0.0/16") ||
+		orig.Routes6[0] != netip.MustParsePrefix("2001:db8:1::/64") {
+		t.Errorf("caller's PushReply mutated by a hook: %+v", orig)
 	}
 }

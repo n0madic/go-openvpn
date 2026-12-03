@@ -236,6 +236,19 @@ wraps whatever the factory returns), and survives `AutoReconnect`.
 go test ./... -race
 ```
 
+This covers only the root module. The repository holds four Go modules
+(`.`, `pkg/netstack`, `cmd/openvpn2socks`, `examples/netstack-http`); run the
+same command from inside each of the others to cover them too.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and push to `master`.
+One job covers each of the four modules (gofmt, `go vet`, `go build`,
+`go test -race`) using the Go version from that module's `go.mod`; a second
+job brings up the Docker servers from `test/integration/` (see below), runs the
+integration suites, dumps the server logs on failure, and always removes the
+containers.
+
 ### Unit / simulated E2E (always run)
 
 All layers ship with golden-vector unit tests plus full E2E integration

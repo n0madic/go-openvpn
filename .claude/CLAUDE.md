@@ -29,6 +29,11 @@ cd pkg/netstack && go test -race -count=1 ./...     # adapter only (PushReply→
 cd cmd/openvpn2socks && go test -race -count=1 ./...
 ```
 
+CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, `go build` and
+`go test -race` in each of the four modules (matrix leg per `go.mod`, built
+with that module's own `go` directive version), plus the Docker integration
+suite as a separate job. A new `go.mod` needs a matrix entry there.
+
 ### Real-server integration suite (Docker, OpenVPN 2.6.x via `alpine:latest`)
 
 ```bash
@@ -140,7 +145,10 @@ internal/session         Orchestrator. Goroutines per active session
   pin a `Read` past its deadline — the call returns `ErrDeadlineExceeded`
   and the next call resumes reconnect.
 - `Client.PushedOptions() PushReply` — re-queried lazily, so post-reconnect
-  values are reflected.
+  values are reflected. Each call (and each `OnReconnect` hook invocation)
+  returns an independent snapshot: `Routes`/`Routes6`/`DNS` are cloned, so a
+  caller mutating them can't corrupt session state or another hook's view.
+  `RemoteIP` is the IPv4 peer from `ifconfig` (the v6 peer is `RemoteIP6`).
 - `Client.Close()` — sends `EXIT\0` over the control channel
   (explicit-exit-notify) and waits for the reliable layer to drain it.
 - `Config.DialTransport TransportDialer` — optional injectable transport.

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -16,8 +17,13 @@ import (
 )
 
 // PushReply is the public-facing view of the server's PUSH_REPLY.
+//
+// A PushReply is a snapshot: the Routes, Routes6 and DNS slices are owned by
+// the receiver, so mutating them never affects the Client or any other
+// snapshot.
 type PushReply struct {
-	LocalIP      netip.Addr
+	LocalIP      netip.Addr // from "ifconfig": local tunnel address
+	RemoteIP     netip.Addr // from "ifconfig": peer address (point-to-point / net30 topologies)
 	Netmask      netip.Addr
 	Gateway      netip.Addr
 	LocalIP6     netip.Prefix // from "ifconfig-ipv6": local address + prefix length
@@ -31,6 +37,16 @@ type PushReply struct {
 	PingInterval time.Duration
 	PingRestart  time.Duration
 	Topology     string
+}
+
+// clone returns a copy of pr whose slices do not alias pr's. Every other
+// field is an immutable value type, so a shallow copy plus the three slice
+// clones fully detaches the snapshot.
+func (pr PushReply) clone() PushReply {
+	pr.Routes = slices.Clone(pr.Routes)
+	pr.Routes6 = slices.Clone(pr.Routes6)
+	pr.DNS = slices.Clone(pr.DNS)
+	return pr
 }
 
 var errInvalidConfig = errors.New("openvpn: nil Config")

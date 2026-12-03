@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/n0madic/go-openvpn/internal/control"
+	"github.com/n0madic/go-openvpn/internal/proto"
 	"github.com/n0madic/go-openvpn/internal/session"
 	"github.com/n0madic/go-openvpn/internal/trace"
 	"github.com/n0madic/go-openvpn/internal/transport"
@@ -627,7 +628,10 @@ func (c *Client) FireOnReconnect(pr PushReply) {
 						"recovered", fmt.Sprint(r))
 				}
 			}()
-			h(pr)
+			// Each hook gets its own snapshot so one that mutates its
+			// slices cannot corrupt what the next hook (or the caller of
+			// FireOnReconnect) observes.
+			h(pr.clone())
 		}()
 	}
 }
@@ -1312,9 +1316,16 @@ func (c *Client) PushedOptions() PushReply {
 
 // pushReplyFrom projects s's parsed PUSH_REPLY onto the public type.
 func pushReplyFrom(s *session.Session) PushReply {
-	pr := s.PushReply()
+	return publicPushReply(s.PushReply())
+}
+
+// publicPushReply projects the internal PUSH_REPLY onto the public type. The
+// internal value shares its slices' backing arrays with the live session, so
+// the result is cloned: callers can mutate it without touching session state.
+func publicPushReply(pr proto.PushReply) PushReply {
 	return PushReply{
 		LocalIP:      pr.LocalIP,
+		RemoteIP:     pr.RemoteIP,
 		Netmask:      pr.Netmask,
 		Gateway:      pr.Gateway,
 		LocalIP6:     pr.LocalIP6,
@@ -1328,7 +1339,7 @@ func pushReplyFrom(s *session.Session) PushReply {
 		PingInterval: pr.PingInterval,
 		PingRestart:  pr.PingRestart,
 		Topology:     pr.Topology,
-	}
+	}.clone()
 }
 
 // TunnelMTU returns the negotiated tunnel MTU.
