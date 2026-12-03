@@ -6,7 +6,7 @@
 #   make bench  # run all benchmarks (pure-tunnel) against the live server
 #   make logs   # tail server logs
 #   make down   # stop and remove the server
-#   make all    # pki + up + test + down (one-shot CI flow)
+#   make all    # pki + up + test, then down even on failure (one-shot flow)
 #   make clean  # tear down, wipe PKI
 
 SHELL := /bin/bash
@@ -54,7 +54,13 @@ bench: wait
 	cd ../.. && go test -tags=integration -bench=$(BENCH) -benchmem \
 	    -benchtime=$(BENCHTIME) -run=^$$ -timeout=600s ./test/integration/...
 
-all: up wait test down
+# `down` runs even when a test fails (a plain `up wait test down` prerequisite
+# chain stops at the first failure and leaks the containers).
+all:
+	@set -e; \
+	trap '$(MAKE) down' EXIT; \
+	$(MAKE) up; \
+	$(MAKE) test
 
 clean: down
 	rm -rf ./pki
