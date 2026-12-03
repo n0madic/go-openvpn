@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -174,6 +175,25 @@ type Config struct {
 	// passed through to the factory and may be empty.
 	RemoteAddr string
 
+	// Endpoints, when non-empty, supersedes Network and RemoteAddr: Dial
+	// tries the endpoints in order (one attempt each, no backoff between them)
+	// and uses the first that completes the handshake; AutoReconnect rotates
+	// through them the same way, starting from the endpoint the last session
+	// used. Order is the caller's policy (the pkg/ovpn parser puts the
+	// preferred remote first). Each attempt dials a fresh transport — a custom
+	// DialTransport is invoked per attempt with that endpoint's Network and
+	// RemoteAddr — and verifies the server certificate independently.
+	// ErrAuthFailed is terminal: it stops the round instead of trying the
+	// remaining endpoints with the same credentials. Empty keeps the
+	// single-endpoint behaviour.
+	Endpoints []Endpoint
+	// EndpointAttemptTimeout bounds one attempt against one endpoint (dial and
+	// handshake) so a dead endpoint costs a bounded time before the next is
+	// tried. Zero means 15s when Endpoints has more than one entry and no cap
+	// otherwise; a negative value disables the cap. HandshakeTimeout, if set,
+	// applies in addition.
+	EndpointAttemptTimeout time.Duration
+
 	// DialTransport, when non-nil, overrides the built-in UDP/TCP dialer:
 	// the library calls it to obtain the underlying Transport instead of
 	// dialing a socket itself. This is the seam for running OpenVPN over a
@@ -250,7 +270,10 @@ type Config struct {
 	// false and react to RestartError themselves.
 	AutoReconnect bool
 	// ReconnectMaxAttempts caps how many times AutoReconnect will retry
-	// before surfacing ErrReconnectGaveUp. Zero means unlimited.
+	// before surfacing ErrReconnectGaveUp. Zero means unlimited. With
+	// Endpoints an attempt is one full round over all endpoints (backoff
+	// applies between rounds, not between endpoints), so a single endpoint
+	// behaves as before.
 	ReconnectMaxAttempts int
 	// ReconnectMaxInterval is the cap on exponential backoff between
 	// reconnect attempts. Default 60s.
@@ -355,6 +378,15 @@ type Stats struct {
 type Client struct {
 	cfg *Config
 	log *slog.Logger
+
+	// endpoints is the immutable endpoint list (a copy of Config.Endpoints,
+	// or the single Network/RemoteAddr pair). endpointIdx is the cursor: the
+	// endpoint the current session came up on, which the next reconnect tries
+	// first. It is written only under reconnectMu (and once in Dial), read
+	// lock-free by Endpoint. dial is a test seam; nil means dialEndpoint.
+	endpoints   []Endpoint
+	endpointIdx atomic.Int32
+	dial        endpointDialer
 
 	mu sync.RWMutex
 	s  *session.Session
@@ -677,7 +709,11 @@ func Dial(ctx context.Context, cfg *Config) (*Client, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 
-	s, err := dialSession(ctx, cfg)
+	if err := validateEndpoints(cfg); err != nil {
+		return nil, err
+	}
+	endpoints := slices.Clone(cfg.endpointList())
+	s, endpointIdx, err := dialRound(ctx, cfg, endpoints, 0, dialEndpoint, log)
 	if err != nil {
 		return nil, err
 	}
@@ -691,11 +727,13 @@ func Dial(ctx context.Context, cfg *Config) (*Client, error) {
 	c := &Client{
 		cfg:           cfg,
 		log:           log,
+		endpoints:     endpoints,
 		s:             s,
 		ctx:           cCtx,
 		cancel:        cancel,
 		unrecoverable: make(chan struct{}),
 	}
+	c.endpointIdx.Store(int32(endpointIdx))
 	c.tun = &tunnel{c: c}
 	// Mark the initial session-up time so decideStallSurrender can
 	// measure subsequent session lifetimes from the handshake itself,
@@ -790,10 +828,10 @@ func validateScramble(sc *ScrambleConfig) error {
 	return nil
 }
 
-// dialSession brings up one internal session, honouring a caller-supplied
-// Config.DialTransport when present. It is the single dial entry point
-// shared by Dial and the AutoReconnect path, so a custom transport is
-// re-created on every reconnect cycle. When Config.Scramble is non-nil
+// dialSession brings up one internal session against cfg.Network/RemoteAddr,
+// honouring a caller-supplied Config.DialTransport when present. Dial and the
+// AutoReconnect path reach it through dialRound/dialEndpoint (which aim cfg at
+// one Endpoint), so a custom transport is re-created on every attempt. When Config.Scramble is non-nil
 // the transport — whether built-in UDP/TCP or returned from
 // DialTransport — is wrapped with the configured per-packet obfuscation
 // layer. ctx scopes the handshake.
@@ -973,7 +1011,7 @@ func (c *Client) reconnectInstall(callCtx context.Context, failed *session.Sessi
 		// long reconnect loops (unlimited attempts on a flaky network) would
 		// accumulate one captured closure per failed attempt on the defer
 		// stack until the whole reconnect call returns.
-		s, err := func() (*session.Session, error) {
+		s, endpointIdx, err := func() (*session.Session, int, error) {
 			dialCtx, dialCancel := context.WithCancel(c.ctx)
 			defer dialCancel()
 			stopWatch := make(chan struct{})
@@ -993,7 +1031,15 @@ func (c *Client) reconnectInstall(callCtx context.Context, failed *session.Sessi
 				case <-stopWatch:
 				}
 			}()
-			return dialSession(dialCtx, c.cfg)
+			dial := c.dial
+			if dial == nil {
+				dial = dialEndpoint
+			}
+			endpoints := c.endpoints
+			if len(endpoints) == 0 {
+				endpoints = c.cfg.endpointList()
+			}
+			return dialRound(dialCtx, c.cfg, endpoints, int(c.endpointIdx.Load()), dial, c.log)
 		}()
 
 		if err != nil && errors.Is(err, ErrAuthFailed) {
@@ -1045,7 +1091,11 @@ func (c *Client) reconnectInstall(callCtx context.Context, failed *session.Sessi
 			// from this point, not from the previous handshake.
 			now := time.Now().Round(0)
 			c.sessionUp.Store(&now)
-			c.log.Info("reconnect successful", "attempt", attempt)
+			// Stick to the endpoint that worked: the next reconnect tries it first.
+			// TODO: also advance the cursor when the session dies short-lived
+			// (stall-surrender territory), not only when a dial fails.
+			c.endpointIdx.Store(int32(endpointIdx))
+			c.log.Info("reconnect successful", "attempt", attempt, "endpoint", c.Endpoint().String())
 			// The caller notifies subscribers (e.g. pkg/netstack updating
 			// the gVisor NIC to the new tunnel IP) via fireHooksFor once
 			// reconnectMu is released — AFTER the new session is published
@@ -1342,6 +1392,20 @@ func publicPushReply(pr proto.PushReply) PushReply {
 		PingRestart:  pr.PingRestart,
 		Topology:     pr.Topology,
 	}.clone()
+}
+
+// Endpoint returns the endpoint the current session is connected through:
+// the Network/RemoteAddr pair when Config.Endpoints is empty, otherwise the
+// entry the last successful (re)connect used.
+func (c *Client) Endpoint() Endpoint {
+	if len(c.endpoints) == 0 {
+		return Endpoint{Network: c.cfg.Network, RemoteAddr: c.cfg.RemoteAddr}
+	}
+	i := int(c.endpointIdx.Load())
+	if i < 0 || i >= len(c.endpoints) {
+		i = 0
+	}
+	return c.endpoints[i]
 }
 
 // TunnelMTU returns the negotiated tunnel MTU.

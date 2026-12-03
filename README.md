@@ -119,6 +119,39 @@ with the library's policy — `comp-lzo`, `compress lz4`, `dev tap`, non-AEAD
 tolerated (dropped — AEAD is negotiated via NCP) and comfort directives
 (`persist-key`, `nobind`, …) are accepted as no-ops.
 
+#### Multiple remotes and failover
+
+By default only the picked remote (the first, or the `remote-random` /
+`PickRemote` choice) is dialled, and AutoReconnect keeps re-dialling that one.
+To fail over across a profile's `remote` lines set `ParseOptions.AllRemotes`;
+the parser then fills `Config.Endpoints` (also usable by hand: a list of
+`openvpn.Endpoint{Network, RemoteAddr, ServerName}`):
+
+```go
+p, err := ovpn.ParseFile("vpn-profile.ovpn", &ovpn.ParseOptions{AllRemotes: true})
+cli, err := openvpn.Dial(ctx, p.Config)   // first endpoint that completes the handshake wins
+log.Println("connected via", cli.Endpoint())
+```
+
+- Endpoints are tried in order, one attempt each, with no backoff between
+  them; the picked remote comes first, the rest follow in file order (shuffled
+  under `remote-random`). Each remote keeps its own `udp`/`tcp` protocol, and
+  every attempt dials a fresh transport (a custom `DialTransport` is called per
+  attempt with that endpoint's address).
+- One attempt is capped by `Config.EndpointAttemptTimeout` (default 15s with
+  several endpoints), so a blackholed endpoint costs a bounded time.
+- AutoReconnect starts each reconnect at the endpoint the last session used and
+  rotates on failure. `ReconnectMaxAttempts` counts full rounds over the list;
+  backoff applies between rounds.
+- `AUTH_FAILED` is terminal: the other endpoints are not tried with the same
+  credentials. Any other failure, including a TLS certificate verification
+  error, just moves on to the next endpoint (logged, and kept in the returned
+  error); every attempt verifies the server certificate on its own.
+- Server identity follows the profile: a `verify-x509-name` or
+  `ServerNameOverride` is shared by all remotes, otherwise each hostname remote
+  is verified against its own hostname. A mix of hostname and IP-literal
+  remotes without an explicit name is rejected with `ErrNoServerIdentity`.
+
 #### Parsing untrusted profiles
 
 By default the parser is permissive and trusts the profile: it follows file

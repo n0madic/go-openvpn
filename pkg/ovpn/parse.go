@@ -137,6 +137,21 @@ type ParseOptions struct {
 	// or explicitly opt into this risk by setting AllowNoServerIdentity.
 	AllowNoServerIdentity bool
 
+	// AllRemotes, when true and the profile has more than one `remote`,
+	// fills Config.Endpoints with every remote so openvpn.Dial and
+	// AutoReconnect fail over between them instead of using only the picked
+	// one. The picked remote (first, `remote-random`, or PickRemote) comes
+	// first; the rest follow in file order, shuffled when `remote-random`
+	// is set and PickRemote is not. Each remote keeps its own protocol.
+	// Server identity is checked per remote: with a verify-x509-name or
+	// ServerNameOverride all remotes share that name, otherwise each
+	// hostname remote is verified against its own hostname. Without an
+	// explicit name, mixing hostname and IP-literal remotes is rejected with
+	// ErrNoServerIdentity (even with AllowNoServerIdentity, which cannot
+	// express "no identity for some remotes"). Default false keeps the
+	// single-remote behaviour of Config.RemoteAddr.
+	AllRemotes bool
+
 	// PickRemote chooses one of the parsed remotes. nil = pick the first
 	// (or a random one if the file declares `remote-random`).
 	PickRemote func([]Remote) Remote
@@ -976,6 +991,28 @@ func (s *parseState) finalize() (*Parsed, error) {
 
 	picked := s.pickRemote()
 
+	// Failover list (ParseOptions.AllRemotes): picked first, then the rest.
+	var ordered []Remote
+	if s.opt.AllRemotes && len(s.remotes) > 1 {
+		ordered = s.orderedRemotes(picked)
+	}
+	explicitName := s.opt.ServerNameOverride != "" || s.serverName != ""
+	if ordered != nil && !explicitName {
+		// Per-endpoint names exist only for hostname remotes. A hostname/IP
+		// mix would leave some endpoints without an identity to verify while
+		// others have one, which a single TLS policy cannot express — refuse
+		// rather than silently weaken the hostname ones.
+		hostnames := 0
+		for _, r := range ordered {
+			if isHostname(r.Host) {
+				hostnames++
+			}
+		}
+		if hostnames != 0 && hostnames != len(ordered) {
+			return nil, fmt.Errorf("%w: AllRemotes mixes hostname and IP-literal remotes; set ParseOptions.ServerNameOverride or add a verify-x509-name directive", ErrNoServerIdentity)
+		}
+	}
+
 	tlsCfg := &tls.Config{}
 	if s.tlsMinVer != 0 {
 		tlsCfg.MinVersion = s.tlsMinVer
@@ -1124,11 +1161,46 @@ func (s *parseState) finalize() (*Parsed, error) {
 		Scramble:        s.scramble,
 	}
 
+	if ordered != nil {
+		cfg.Endpoints = make([]openvpn.Endpoint, len(ordered))
+		for i, r := range ordered {
+			ep := openvpn.Endpoint{Network: s.proto, RemoteAddr: r.Addr()}
+			if n := normalizeProto(r.Proto); n != "" {
+				ep.Network = n
+			}
+			// An explicit name is already in the shared TLS config; otherwise
+			// verify each hostname remote against its own name.
+			if !explicitName && isHostname(r.Host) {
+				ep.ServerName = r.Host
+			}
+			cfg.Endpoints[i] = ep
+		}
+	}
+
 	return &Parsed{
 		Config:       cfg,
 		Remotes:      append([]Remote(nil), s.remotes...),
 		AuthUserPass: s.authUserPass,
 	}, nil
+}
+
+// orderedRemotes returns the failover order for ParseOptions.AllRemotes:
+// picked first, then every other remote in file order — shuffled when
+// `remote-random` is set and no PickRemote override is in play.
+func (s *parseState) orderedRemotes(picked Remote) []Remote {
+	rest := make([]Remote, 0, len(s.remotes))
+	skipped := false
+	for _, r := range s.remotes {
+		if !skipped && r == picked {
+			skipped = true // drop exactly one occurrence of the picked remote
+			continue
+		}
+		rest = append(rest, r)
+	}
+	if s.remoteRand && s.opt.PickRemote == nil {
+		rand.Shuffle(len(rest), func(i, j int) { rest[i], rest[j] = rest[j], rest[i] })
+	}
+	return append([]Remote{picked}, rest...)
 }
 
 // pickRemote returns the configured Remote, honoring PickRemote if set and

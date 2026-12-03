@@ -149,6 +149,23 @@ internal/session         Orchestrator. Goroutines per active session
   returns an independent snapshot: `Routes`/`Routes6`/`DNS` are cloned, so a
   caller mutating them can't corrupt session state or another hook's view.
   `RemoteIP` is the IPv4 peer from `ifconfig` (the v6 peer is `RemoteIP6`).
+- `Config.Endpoints []Endpoint` (+ `EndpointAttemptTimeout`, `Client.Endpoint()`,
+  `ovpn.ParseOptions.AllRemotes`) — multi-remote failover, all in
+  `endpoints.go`. `dialRound` makes one pass over the list starting at the
+  `Client.endpointIdx` cursor (set only on success, under `reconnectMu`, so
+  reconnects stick to the endpoint that worked) and is the only dial path for
+  both `Dial` and `reconnectInstall`. Sequential by design — parallel
+  handshakes would burn provider rate limits / device-auth slots. Per-endpoint
+  failures (refused, timeout, TLS verify) advance to the next endpoint;
+  `ErrAuthFailed` and a cancelled ctx end the round (ctx cancel does not move
+  the cursor). `ReconnectMaxAttempts` counts rounds; backoff is between rounds.
+  `EndpointAttemptTimeout` defaults to 15s only when there are >1 endpoints
+  (`HandshakeTimeout` defaults to unlimited, so without a cap a blackholed UDP
+  endpoint would stall the failover). With one endpoint the dial error is
+  returned unwrapped, exactly as before. The parser never weakens identity
+  checks: hostname/IP-literal mixes without an explicit name are rejected.
+  TODO: also advance the cursor when a session dies short-lived (stall), not
+  only on dial failure.
 - `Client.Close()` — sends `EXIT\0` over the control channel
   (explicit-exit-notify) and waits for the reliable layer to drain it.
 - `Config.DialTransport TransportDialer` — optional injectable transport.
