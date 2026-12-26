@@ -88,27 +88,31 @@ func TestRekeyState_ManualTrigger(t *testing.T) {
 	}
 }
 
-// TestClassifyAutoRekey verifies that a scheduled rekey colliding with a
-// concurrent one, or with session shutdown, is not treated as a fatal
-// failure that would restart a healthy session.
+// TestClassifyAutoRekey verifies that a scheduled rekey the server refuses, or one
+// colliding with a concurrent one or with session shutdown, is not treated as a
+// fatal failure that would restart a healthy session.
 func TestClassifyAutoRekey(t *testing.T) {
 	t.Parallel()
-	genuine := errors.New("tls handshake timeout")
+	refused := errors.New("tls handshake timeout")
 	cases := []struct {
-		name     string
-		err      error
-		shutdown bool
-		want     autoRekeyOutcome
+		name      string
+		err       error
+		shutdown  bool
+		exhausted bool
+		want      autoRekeyOutcome
 	}{
-		{"success", nil, false, autoRekeyDone},
-		{"concurrent", ErrRekeyInProgress, false, autoRekeyConcurrent},
-		{"concurrent wrapped", fmt.Errorf("x: %w", ErrRekeyInProgress), false, autoRekeyConcurrent},
-		{"closed", ErrClosed, false, autoRekeyShutdown},
-		{"ctx cancelled during shutdown", context.Canceled, true, autoRekeyShutdown},
-		{"genuine failure", genuine, false, autoRekeyFailed},
+		{"success", nil, false, false, autoRekeyDone},
+		{"concurrent", ErrRekeyInProgress, false, false, autoRekeyConcurrent},
+		{"concurrent wrapped", fmt.Errorf("x: %w", ErrRekeyInProgress), false, false, autoRekeyConcurrent},
+		{"concurrent, key used up", ErrRekeyInProgress, false, true, autoRekeyConcurrent},
+		{"closed", ErrClosed, false, false, autoRekeyShutdown},
+		{"ctx cancelled during shutdown", context.Canceled, true, false, autoRekeyShutdown},
+		{"shutdown, key used up", refused, true, true, autoRekeyShutdown},
+		{"refused", refused, false, false, autoRekeyRefused},
+		{"refused, key used up", refused, false, true, autoRekeyFailed},
 	}
 	for _, tc := range cases {
-		if got := classifyAutoRekey(tc.err, tc.shutdown); got != tc.want {
+		if got := classifyAutoRekey(tc.err, tc.shutdown, tc.exhausted); got != tc.want {
 			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
 		}
 	}

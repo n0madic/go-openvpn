@@ -1161,6 +1161,63 @@ func TestRekeyRestartsRenegTimer(t *testing.T) {
 	}
 }
 
+// TestScheduledRekeyFails verifies what a failed rekey scheduled by Config.Reneg
+// does to the session. A server that ignores it leaves the session as it was, and
+// it is asked again an interval later. The session ends only if the server had
+// accepted the rekey, or if the current key is used up.
+func TestScheduledRekeyFails(t *testing.T) {
+	t.Parallel()
+	const reneg = 5 * time.Minute
+	run := func(name string, check func(*testing.T, *session.Session, *rekeyRecorder)) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, reneg)
+				check(t, sess, rec)
+			})
+		})
+	}
+	run("ignored", func(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
+		rec.set(func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt })
+		start := time.Now()
+		for time.Since(start) < 4*reneg {
+			time.Sleep(10 * time.Second)
+			echoCheck(t, sess, fmt.Appendf(nil, "%s after Dial", time.Since(start)))
+		}
+		rec.set(func(r *rekeyRecorder) {
+			r.dropSoftResets = 0
+			// An attempt takes up to two minutes, so there is one every seven.
+			var pauses []time.Duration
+			for i, at := range r.softResets {
+				if i > 0 && at.Sub(r.softResets[i-1]) > time.Minute {
+					pauses = append(pauses, at.Sub(r.softResets[i-1]))
+				}
+			}
+			if len(pauses) != 2 || slices.Min(pauses) < reneg {
+				t.Errorf("got pauses %v between the attempts, want 2 of at least %s", pauses, reneg)
+			}
+		})
+		rec.waitDataOut(t, 1, 2*reneg)
+		echoCheck(t, sess, []byte("after-rekey"))
+	})
+	run("ignored, key used up", func(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
+		rec.set(func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt })
+		session.ExhaustActiveSlot(t, sess)
+		time.Sleep(3 * time.Minute)
+		var re *session.RestartError
+		if err := sess.CloseErr(); !errors.As(err, &re) || !strings.Contains(re.Reason, "auto-rekey failed") {
+			t.Fatalf("CloseErr: got %v, want a RestartError for the failed rekey", err)
+		}
+	})
+	run("server silent after TLS", func(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
+		rec.set(func(r *rekeyRecorder) { r.stallAfterTLS = true })
+		time.Sleep(reneg + 3*time.Minute)
+		checkRestarting(t, sess, rec)
+	})
+}
+
 // TestRekeySilencesOldControlChannel verifies that a rekey leaves nothing on
 // the old key-id's control channel — in particular no TLS close_notify from
 // closing the previous tls.Conn. OpenVPN over TCP drops the client on the first
@@ -1234,6 +1291,7 @@ type rekeyRecorder struct {
 	stale *staleControlRecorder
 
 	mu          sync.Mutex
+	softResets  []time.Time         // when the client sent one, lost or not
 	tlsIn       map[uint8]bool      // key-ids the server has sent TLS records on
 	stalled     map[uint8]bool      // key-ids stallAfterTLS has kicked in on
 	dataIn      map[uint8]bool      // key-ids the server has sent data on
@@ -1302,9 +1360,12 @@ func (r *rekeyRecorder) WritePacket(ctx context.Context, p []byte) error {
 		if !r.dataIn[kid] {
 			r.dataEarly++
 		}
-	case opcode == proto.PControlSoftResetV1 && r.dropSoftResets > 0:
-		r.dropSoftResets--
-		drop = true
+	case opcode == proto.PControlSoftResetV1:
+		r.softResets = append(r.softResets, time.Now())
+		if r.dropSoftResets > 0 {
+			r.dropSoftResets--
+			drop = true
+		}
 	case opcode == proto.PControlV1 && !r.controlIn[kid]:
 		r.tlsTooEarly++
 	case opcode == proto.PControlV1 && kid != 0 && r.tlsIn[kid] && r.stallAfterTLS:
@@ -1932,8 +1993,10 @@ func runRekeyAwareServer(
 			if msg != "PUSH_REQUEST" {
 				return errors.New("expected PUSH_REQUEST")
 			}
+			// A long ping-restart, because this server sends no PINGs of its own:
+			// a client that can't send either gets nothing from it.
 			pushReply := "PUSH_REPLY,ifconfig 10.8.0.6 255.255.255.0,topology subnet,peer-id " + itoa(peerID) +
-				",cipher " + cipher + ",tun-mtu 1500,ping 10,ping-restart 60"
+				",cipher " + cipher + ",tun-mtu 1500,ping 10,ping-restart 600"
 			if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
 				return err
 			}

@@ -61,7 +61,7 @@ func (r *rekeyState) Check(slot *data.Slot, now time.Time) bool {
 		r.triggered.Store(true)
 		return true
 	}
-	if slot != nil && slot.SendPID() >= data.PacketIDRekeyThreshold {
+	if slot != nil && slot.Exhausted() {
 		r.triggered.Store(true)
 		return true
 	}
@@ -89,17 +89,21 @@ const (
 	// treat it as this interval's rekey instead of killing the session.
 	autoRekeyConcurrent
 	// autoRekeyShutdown: the session is closing (ErrClosed, or the worker
-	// ctx was cancelled). Exit quietly; a deliberate Close must not be
-	// relabelled as a RestartError.
+	// ctx was cancelled), or the failed rekey itself has cost it. Exit
+	// quietly; a deliberate Close must not be relabelled as a RestartError.
 	autoRekeyShutdown
-	// autoRekeyFailed: a genuine rekey failure on a live session.
+	// autoRekeyRefused: the server did not accept the rekey, but the current
+	// key is still good. Go on with it and ask again an interval later.
+	autoRekeyRefused
+	// autoRekeyFailed: there is no new key, and the current one is used up.
 	autoRekeyFailed
 )
 
 // classifyAutoRekey maps PerformSoftReset's error onto the action
 // rekeyWatch must take. shuttingDown reports whether the session (or the
-// watch's own ctx) is already being torn down.
-func classifyAutoRekey(err error, shuttingDown bool) autoRekeyOutcome {
+// watch's own ctx) is already being torn down, keyExhausted whether nothing more
+// can be sent on the current key.
+func classifyAutoRekey(err error, shuttingDown, keyExhausted bool) autoRekeyOutcome {
 	switch {
 	case err == nil:
 		return autoRekeyDone
@@ -107,13 +111,17 @@ func classifyAutoRekey(err error, shuttingDown bool) autoRekeyOutcome {
 		return autoRekeyConcurrent
 	case shuttingDown || errors.Is(err, ErrClosed):
 		return autoRekeyShutdown
-	default:
+	case keyExhausted:
 		return autoRekeyFailed
+	default:
+		return autoRekeyRefused
 	}
 }
 
-// rekeyWatch fires PerformSoftReset when a rekey condition is reached. If
-// the rekey genuinely fails, the session is closed with a RestartError.
+// rekeyWatch fires PerformSoftReset when a rekey condition is reached. A rekey the
+// server does not accept is no reason to restart a working session, so it is tried
+// again an interval later, unless the current key is used up. PerformSoftReset
+// itself takes care of one that fails after the server has accepted it.
 //
 // The renegotiation interval counts from the last key exchange, whoever started
 // it (upstream: ks->established). Counting from our own rekeys only would fire
@@ -136,7 +144,8 @@ func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 				continue
 			}
 			err := s.rekeyMgr.PerformSoftReset(ctx)
-			switch classifyAutoRekey(err, ctx.Err() != nil || s.closed.Load()) {
+			shuttingDown := ctx.Err() != nil || s.closed.Load() || s.CloseErr() != nil
+			switch classifyAutoRekey(err, shuttingDown, s.slots.Newest().Exhausted()) {
 			case autoRekeyDone:
 				state.Reset(time.Now())
 			case autoRekeyConcurrent:
@@ -148,6 +157,10 @@ func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 				state.Reset(time.Now())
 			case autoRekeyShutdown:
 				return
+			case autoRekeyRefused:
+				s.log.Warn("server did not accept the scheduled rekey, keeping the current key",
+					"err", err, "retry_in", state.reneg)
+				state.Reset(time.Now())
 			case autoRekeyFailed:
 				s.log.Error("auto-rekey failed, closing session", "err", err)
 				// Record a RestartError so CloseErr() is non-nil and

@@ -259,6 +259,8 @@ type Config struct {
 	HandshakeTimeout time.Duration
 
 	// Reneg is the automatic soft-reset rekey interval (default 0 = disabled).
+	// If the server does not accept a rekey, the session goes on with the
+	// current key and asks again after another interval.
 	// Mirrors OpenVPN's --reneg-sec; renamed away from "Seconds" because the
 	// field is a time.Duration (staticcheck ST1011).
 	Reneg time.Duration

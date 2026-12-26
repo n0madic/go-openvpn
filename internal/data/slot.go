@@ -319,3 +319,7 @@ func (s *Slot) OpenInto(dst, packet []byte) ([]byte, error) {
 // SendPID returns the current outbound packet-id (for diagnostics and rekey
 // trigger).
 func (s *Slot) SendPID() uint32 { return s.sendPID.Load() }
+
+// Exhausted reports whether the slot has run out of packet-ids, i.e. Seal fails
+// with ErrPacketIDExhausted from now on.
+func (s *Slot) Exhausted() bool { return s.SendPID() >= PacketIDRekeyThreshold }

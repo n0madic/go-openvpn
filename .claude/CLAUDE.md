@@ -294,7 +294,9 @@ internal/session         Orchestrator. Goroutines per active session
    key-id without a layer gets no session-id check, so another holder of a shared
    tls-auth/tls-crypt key can forge it. An abort before the answer needs no special
    care: the server repeats its own `SOFT_RESET`, which starts `AnswerSoftReset`.
-   `rekeyWatch` is stricter: a scheduled rekey that fails always restarts.
+   The same goes for a rekey scheduled by `Reneg`: `rekeyWatch` tries a refused one
+   again an interval later. It restarts the session on its own only if the current
+   key is out of packet-ids, because then nothing more can be sent.
 6. **OpenVPN PEM header for tls-crypt static key uses lowercase `key`**:
    `-----BEGIN OpenVPN Static key V1-----`. Both cases are accepted on
    read but emit with lowercase.

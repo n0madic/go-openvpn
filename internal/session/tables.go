@@ -91,7 +91,7 @@ func (t *slotTable) Active() *data.Slot {
 	t.mu.RLock()
 	slot := t.byKID[uint8(t.active.Load())]
 	t.mu.RUnlock()
-	if slot != nil && slot.SendPID() >= data.PacketIDRekeyThreshold {
+	if slot != nil && slot.Exhausted() {
 		if newest := t.Newest(); newest != nil && newest != slot {
 			t.Activate(newest)
 			return newest
