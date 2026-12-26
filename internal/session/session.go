@@ -1191,7 +1191,10 @@ func (s *Session) handleDataIn(pkt []byte, kid uint8) {
 //   - the on-wire session-id differs from the layer's known peer session-id:
 //     packets meant for a different session (load-balancer / NAT echo)
 //     reaching our socket. Only checked when we already know the peer SID;
-//     during the initial handshake the layer hasn't latched it yet.
+//     during the initial handshake the layer hasn't latched it yet. layer is
+//     nil when the packet's key-id has none.
+//
+// Neither case is authenticated, so the result may only feed a counter.
 //
 // The packet header is parsed inline (cheap: 9 bytes); wrapper.Unwrap
 // zeroes its returned sid on error, so we can't reuse it here.
@@ -1199,7 +1202,7 @@ func isStrayUnwrap(pkt []byte, opcode proto.Opcode, layer *reliable.Layer) bool 
 	if opcode == proto.PControlHardResetServerV2 {
 		return true
 	}
-	if len(pkt) >= 9 {
+	if layer != nil && len(pkt) >= 9 {
 		sid := binary.BigEndian.Uint64(pkt[1:9])
 		if expected, ok := layer.RemoteSessionID(); ok && sid != expected {
 			return true
@@ -1208,8 +1211,43 @@ func isStrayUnwrap(pkt []byte, opcode proto.Opcode, layer *reliable.Layer) bool 
 	return false
 }
 
+// isReplay reports whether a control wrapper rejected a packet for its
+// packet-id alone, i.e. the packet did come from a holder of the key.
+func isReplay(err error) bool {
+	return errors.Is(err, tlscrypt.ErrReplay) || errors.Is(err, tlsauth.ErrReplay)
+}
+
 func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 	layer := s.layers.Get(kid)
+	// Authenticate before acting on the packet, even when its key-id has no
+	// layer: a spoofed UDP datagram must not start a rekey or feed
+	// hardResetWatch, which tears the session down.
+	_, sid, _, plain, err := s.wrapper.Unwrap(pkt)
+	if err != nil {
+		// Coalesce the noisy benign case: a server periodically retrying a
+		// fresh handshake (HARD_RESET_SERVER_V2) while our session is alive
+		// produces a wave of replay-rejected packets with pid restarting
+		// from 1. Same for packets bearing a session-id we don't recognize
+		// (another client's traffic landing here via load-balancer / NAT
+		// quirks). Counted but not logged per-packet; statsLogger surfaces
+		// the running total. Anything else still hits Debug so genuine
+		// decrypt anomalies remain visible.
+		if isStrayUnwrap(pkt, opcode, layer) {
+			s.statsStrayHandshake.Add(1)
+			// HARD_RESET_SERVER_V2 specifically is "the server forgot us,
+			// please re-handshake". Count separately so hardResetWatch
+			// can react, but only when the server really sent it: such a
+			// packet has a valid tag and fails on its restarted packet-id
+			// alone. SID mismatch is benign cross-talk / late rekey
+			// remnants and is left alone.
+			if opcode == proto.PControlHardResetServerV2 && isReplay(err) {
+				s.statsHardResetIn.Add(1)
+			}
+			return
+		}
+		s.log.Debug("tls-crypt unwrap failed", "err", err)
+		return
+	}
 	if layer == nil {
 		// Server-initiated rekey: a P_CONTROL_SOFT_RESET_V1 arrives on a
 		// key-id we have not yet created. PerformSoftReset installs the
@@ -1262,31 +1300,6 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 		s.log.Debug("control packet for unknown key-id", "kid", kid, "opcode", opcode)
 		return
 	}
-	opcodeKID, sid, _, plain, err := s.wrapper.Unwrap(pkt)
-	if err != nil {
-		// Coalesce the noisy benign case: a server periodically retrying a
-		// fresh handshake (HARD_RESET_SERVER_V2) while our session is alive
-		// produces a wave of replay-rejected packets with pid restarting
-		// from 1. Same for packets bearing a session-id we don't recognize
-		// (another client's traffic landing here via load-balancer / NAT
-		// quirks). Counted but not logged per-packet; statsLogger surfaces
-		// the running total. Anything else still hits Debug so genuine
-		// decrypt anomalies remain visible.
-		if isStrayUnwrap(pkt, opcode, layer) {
-			s.statsStrayHandshake.Add(1)
-			// HARD_RESET_SERVER_V2 specifically is "the server forgot us,
-			// please re-handshake". Count separately so hardResetWatch
-			// can react. SID mismatch is benign cross-talk / late rekey
-			// remnants and is left alone.
-			if opcode == proto.PControlHardResetServerV2 {
-				s.statsHardResetIn.Add(1)
-			}
-			return
-		}
-		s.log.Debug("tls-crypt unwrap failed", "err", err)
-		return
-	}
-	_ = opcodeKID
 	in := reliable.InPacket{Opcode: opcode, KeyID: kid, SessionID: sid}
 	if opcode == proto.PAckV1 {
 		ap, err := proto.ParseAckPayload(plain)

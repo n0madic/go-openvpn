@@ -147,8 +147,13 @@ func TestReplayDetection(t *testing.T) {
 	if _, _, _, _, err := sw.Unwrap(wrapped); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err := sw.Unwrap(wrapped); err == nil {
-		t.Fatal("expected replay rejection")
+	if _, _, _, _, err := sw.Unwrap(wrapped); !errors.Is(err, ErrReplay) {
+		t.Fatalf("got %v, want ErrReplay", err)
+	}
+	// An already seen packet-id must not hide a bad tag.
+	wrapped[len(wrapped)-1] ^= 1
+	if _, _, _, _, err := sw.Unwrap(wrapped); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("tampered replay: got %v, want ErrAuthFailed", err)
 	}
 }
 

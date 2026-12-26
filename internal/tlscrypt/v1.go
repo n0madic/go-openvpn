@@ -37,6 +37,11 @@ const MinWrappedLen = HeaderLen + wrapPrefixLen
 // ErrAuthFailed signals an HMAC mismatch on unwrap. Treat as a packet drop.
 var ErrAuthFailed = errors.New("tlscrypt: HMAC verification failed")
 
+// ErrReplay signals a packet whose HMAC is valid but whose packet-id was
+// already seen or fell out of the window. The sender does hold the key, e.g. a
+// restarted server counting from 1 again.
+var ErrReplay = errors.New("tlscrypt: replay or out-of-window packet-id")
+
 // Wrapper holds the directional keys and PID counters for a single peer.
 // Concurrent Wrap/Unwrap from different goroutines is safe.
 type Wrapper struct {
@@ -130,7 +135,8 @@ func (w *Wrapper) SetFirstWrapTrailer(b []byte) {
 
 // Unwrap verifies and decrypts a wrapped packet (SIV mode). On success
 // returns (opcode_kid, session_id, packet_id, plaintext, nil). On HMAC
-// mismatch returns ErrAuthFailed. On replay returns a non-nil error.
+// mismatch returns ErrAuthFailed. On replay returns ErrReplay, which is only
+// reported for packets that passed the HMAC check.
 //
 // Algorithm (mirroring OpenVPN tls_crypt_unwrap):
 //  1. Extract tag (32B at offset 13). The first 16 bytes are the AES-CTR IV.
@@ -156,16 +162,6 @@ func (w *Wrapper) Unwrap(packet []byte) (opcodeKID byte, sessionID uint64, packe
 	stream := cipher.NewCTR(w.recvBlock, gotHMAC[:aes.BlockSize])
 	stream.XORKeyStream(plain, cipherText)
 
-	// Replay pre-check (read-only): drop obvious replays before computing
-	// HMAC. The window is only advanced after HMAC verification succeeds,
-	// so an attacker cannot poison it with bogus high packet-ids.
-	w.recvMu.Lock()
-	fresh := w.recvWin.Test(packetID)
-	w.recvMu.Unlock()
-	if !fresh {
-		return 0, 0, 0, nil, fmt.Errorf("tlscrypt: replay or out-of-window pid %d", packetID)
-	}
-
 	// Verify HMAC over op || sid || pid || plaintext.
 	mac := hmac.New(sha256.New, w.keys.RecvHMAC[:])
 	mac.Write(packet[0:adLen])
@@ -175,12 +171,13 @@ func (w *Wrapper) Unwrap(packet []byte) (opcodeKID byte, sessionID uint64, packe
 		return 0, 0, 0, nil, ErrAuthFailed
 	}
 
-	// Mark the packet-id as seen only after authenticity is confirmed.
+	// Check the replay window only after authenticity is confirmed: an attacker
+	// can neither poison it with bogus high packet-ids nor forge an ErrReplay.
 	w.recvMu.Lock()
 	accepted := w.recvWin.Accept(packetID)
 	w.recvMu.Unlock()
 	if !accepted {
-		return 0, 0, 0, nil, fmt.Errorf("tlscrypt: replay or out-of-window pid %d", packetID)
+		return 0, 0, 0, nil, fmt.Errorf("%w: %d", ErrReplay, packetID)
 	}
 
 	return opcodeKID, sessionID, packetID, plain, nil
@@ -226,22 +223,5 @@ func (w *pidWindow) Accept(pid uint32) bool {
 		}
 		w.bitmap |= mask
 		return true
-	}
-}
-
-// Test reports whether pid would be Accept-ed without recording it. Used to
-// drop obvious replays before HMAC verification; the window only advances
-// for authenticated packets. Must be called under the caller's mutex.
-func (w *pidWindow) Test(pid uint32) bool {
-	if pid == 0 {
-		return false
-	}
-	switch {
-	case pid > w.highest:
-		return true
-	case w.highest-pid >= windowSize:
-		return false
-	default:
-		return w.bitmap&(uint64(1)<<(w.highest-pid)) == 0
 	}
 }

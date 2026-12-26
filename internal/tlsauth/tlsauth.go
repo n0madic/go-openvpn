@@ -35,6 +35,10 @@ import (
 // ErrAuthFailed signals an HMAC mismatch on Unwrap. Treat it as a packet drop.
 var ErrAuthFailed = errors.New("tlsauth: HMAC verification failed")
 
+// ErrReplay signals a packet whose HMAC is valid but whose packet-id was
+// already seen or fell out of the window. See tlscrypt.ErrReplay.
+var ErrReplay = errors.New("tlsauth: replay or out-of-window packet-id")
+
 // authHdrLen is the size of the HMAC input header that precedes the payload,
 // in OpenVPN's "authenticated order" (packet-id first):
 //
@@ -122,9 +126,10 @@ func (a *Authenticator) Wrap(opcodeKID byte, sessionID uint64, plaintext []byte)
 
 // Unwrap verifies a wrapped packet. On success it returns (opcode_kid,
 // session_id, packet_id, plaintext, nil). On HMAC mismatch it returns
-// ErrAuthFailed; on replay it returns a non-nil error. The returned plaintext
-// is a fresh copy owned by the caller (so the reliability layer's reorder
-// buffer may retain it past the transport's buffer reuse).
+// ErrAuthFailed; on replay it returns ErrReplay, which is only reported for
+// packets that passed the HMAC check. The returned plaintext is a fresh copy
+// owned by the caller (so the reliability layer's reorder buffer may retain it
+// past the transport's buffer reuse).
 func (a *Authenticator) Unwrap(pkt []byte) (opcodeKID byte, sessionID uint64, packetID uint32, plaintext []byte, err error) {
 	if len(pkt) < MinWrappedLen(a.hlen) {
 		return 0, 0, 0, nil, fmt.Errorf("tlsauth: packet too short: %d", len(pkt))
@@ -136,16 +141,6 @@ func (a *Authenticator) Unwrap(pkt []byte) (opcodeKID byte, sessionID uint64, pa
 	packetID = binary.BigEndian.Uint32(pkt[off : off+4])
 	netTime := pkt[off+4 : off+8]
 	rest := pkt[off+8:]
-
-	// Replay pre-check (read-only): drop obvious replays before computing the
-	// HMAC. The window is only advanced after authenticity is confirmed, so an
-	// attacker cannot poison it with bogus high packet-ids.
-	a.recvMu.Lock()
-	fresh := a.recvWin.Test(packetID)
-	a.recvMu.Unlock()
-	if !fresh {
-		return 0, 0, 0, nil, fmt.Errorf("tlsauth: replay or out-of-window pid %d", packetID)
-	}
 
 	// Recompute the HMAC in authenticated order (packet-id first).
 	var authHdr [authHdrLen]byte
@@ -161,12 +156,13 @@ func (a *Authenticator) Unwrap(pkt []byte) (opcodeKID byte, sessionID uint64, pa
 		return 0, 0, 0, nil, ErrAuthFailed
 	}
 
-	// Mark the packet-id as seen only after authenticity is confirmed.
+	// Check the replay window only after authenticity is confirmed: an attacker
+	// can neither poison it with bogus high packet-ids nor forge an ErrReplay.
 	a.recvMu.Lock()
 	accepted := a.recvWin.Accept(packetID)
 	a.recvMu.Unlock()
 	if !accepted {
-		return 0, 0, 0, nil, fmt.Errorf("tlsauth: replay or out-of-window pid %d", packetID)
+		return 0, 0, 0, nil, fmt.Errorf("%w: %d", ErrReplay, packetID)
 	}
 
 	plaintext = make([]byte, len(rest))
@@ -260,22 +256,5 @@ func (w *pidWindow) Accept(pid uint32) bool {
 		}
 		w.bitmap |= mask
 		return true
-	}
-}
-
-// Test reports whether pid would be Accept-ed without recording it. Used to
-// drop obvious replays before HMAC verification. Must be called under the
-// caller's mutex.
-func (w *pidWindow) Test(pid uint32) bool {
-	if pid == 0 {
-		return false
-	}
-	switch {
-	case pid > w.highest:
-		return true
-	case w.highest-pid >= windowSize:
-		return false
-	default:
-		return w.bitmap&(uint64(1)<<(w.highest-pid)) == 0
 	}
 }

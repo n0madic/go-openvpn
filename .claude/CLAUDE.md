@@ -401,7 +401,11 @@ internal/session         Orchestrator. Goroutines per active session
     `handleControlIn` recognises these via `isStrayUnwrap` and bumps
     `statsHardResetIn` (a strict subset of `statsStrayHandshake`). They
     always arrive on key-id 0, which has no layer after the first rekey, so
-    the no-layer branch counts them too.
+    the no-layer branch counts them too. Only authentic ones count: they carry
+    a valid tag and fail on the restarted packet-id alone (`ErrReplay`, which
+    the wrappers report only after the HMAC check). Keep `Unwrap` ahead of
+    every decision in `handleControlIn`, otherwise a few spoofed UDP datagrams
+    can tear the session down or start a rekey.
     `session.hardResetWatch` polls that counter every 5s and fires
     `RestartError{Reason:"server hard-reset"}` once the count crosses
     `hardResetThreshold=3`. Belt-and-braces, `session.wakeDetectorWatch`

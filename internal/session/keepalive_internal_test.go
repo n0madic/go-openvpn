@@ -3,15 +3,21 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/n0madic/go-openvpn/internal/proto"
+	"github.com/n0madic/go-openvpn/internal/reliable"
+	"github.com/n0madic/go-openvpn/internal/tlsauth"
+	"github.com/n0madic/go-openvpn/internal/tlscrypt"
 	"github.com/n0madic/go-openvpn/internal/workers"
 )
 
@@ -104,18 +110,128 @@ func TestHardResetWatchFiresOnThresholdCrossing(t *testing.T) {
 	}
 }
 
-// TestHardResetCountedWithoutLayer verifies that HARD_RESET_SERVER_V2 still
-// feeds hardResetWatch once key-id 0 has been retired by a rekey: the server
-// always sends it on key-id 0, so no layer is left to route it to.
-func TestHardResetCountedWithoutLayer(t *testing.T) {
+type controlWrapperPair struct {
+	client controlWrapper
+	peer   func(key [tlscrypt.StaticKeyLen]byte) controlWrapper
+}
+
+// controlWrapperPairs builds, per control-channel protection, the client side
+// under test and a factory for peers holding the given static key.
+func controlWrapperPairs(t *testing.T) map[string]controlWrapperPair {
+	t.Helper()
+	must := func(w controlWrapper, err error) controlWrapper {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	crypt := func(key [tlscrypt.StaticKeyLen]byte, dir tlscrypt.Direction) controlWrapper {
+		w, err := tlscrypt.New(key, dir)
+		return must(w, err)
+	}
+	auth := func(key [tlscrypt.StaticKeyLen]byte, dir tlscrypt.Direction) controlWrapper {
+		w, err := tlsauth.New(key, dir, "SHA256")
+		return must(w, err)
+	}
+	return map[string]controlWrapperPair{
+		"tls-crypt": {crypt(testStaticKey(1), tlscrypt.DirectionInverse), func(key [tlscrypt.StaticKeyLen]byte) controlWrapper {
+			return crypt(key, tlscrypt.DirectionNormal)
+		}},
+		"tls-auth": {auth(testStaticKey(1), tlscrypt.DirectionInverse), func(key [tlscrypt.StaticKeyLen]byte) controlWrapper {
+			return auth(key, tlscrypt.DirectionNormal)
+		}},
+	}
+}
+
+func testStaticKey(seed byte) (key [tlscrypt.StaticKeyLen]byte) {
+	for i := range key {
+		key[i] = seed + byte(i)
+	}
+	return key
+}
+
+// TestHardResetCountedOnlyWhenAuthentic verifies what feeds hardResetWatch,
+// which tears the session down: a HARD_RESET_SERVER_V2 of a server that lost
+// our session counts whether or not key-id 0 still has a layer (a rekey retires
+// it, and the server always answers on key-id 0), a spoofed one never does.
+func TestHardResetCountedOnlyWhenAuthentic(t *testing.T) {
 	t.Parallel()
-	s := &Session{log: slog.New(slog.DiscardHandler), layers: newLayerTable()}
+	const opcode = proto.PControlHardResetServerV2
+	opcodeKID := proto.PackOpcodeKID(opcode, 0)
 
-	s.handleControlIn([]byte{proto.PackOpcodeKID(proto.PControlHardResetServerV2, 0)}, proto.PControlHardResetServerV2, 0)
-	s.handleControlIn([]byte{proto.PackOpcodeKID(proto.PControlV1, 0)}, proto.PControlV1, 0)
+	for _, withLayer := range []bool{true, false} {
+		for name, w := range controlWrapperPairs(t) {
+			t.Run(fmt.Sprintf("%s/layer=%t", name, withLayer), func(t *testing.T) {
+				s := &Session{log: slog.New(slog.DiscardHandler), layers: newLayerTable(), wrapper: w.client}
+				if withLayer {
+					s.layers.Install(0, reliable.New(reliable.Config{}))
+				}
+				// The session so far: the client has seen a few packet-ids.
+				server := w.peer(testStaticKey(1))
+				for range 5 {
+					if _, _, _, _, err := w.client.Unwrap(server.Wrap(opcodeKID, 1, nil)); err != nil {
+						t.Fatal(err)
+					}
+				}
 
-	if got := s.Stats(); got.HardResetIn != 1 || got.StrayHandshake != 1 {
-		t.Fatalf("HardResetIn = %d, StrayHandshake = %d, want 1 and 1", got.HardResetIn, got.StrayHandshake)
+				tampered := w.peer(testStaticKey(1)).Wrap(opcodeKID, 2, []byte("body"))
+				tampered[len(tampered)-1] ^= 1
+				spoofed := [][]byte{
+					{opcodeKID},
+					append([]byte{opcodeKID}, make([]byte, 80)...),
+					w.peer(testStaticKey(2)).Wrap(opcodeKID, 2, nil),
+					tampered,
+				}
+				for _, pkt := range spoofed {
+					s.handleControlIn(pkt, opcode, 0)
+				}
+				if got := s.Stats(); got.HardResetIn != 0 || got.StrayHandshake != uint64(len(spoofed)) {
+					t.Fatalf("spoofed: HardResetIn = %d, StrayHandshake = %d, want 0 and %d",
+						got.HardResetIn, got.StrayHandshake, len(spoofed))
+				}
+
+				// A restarted server holds the key but counts from 1 again.
+				restarted := w.peer(testStaticKey(1))
+				for range hardResetThreshold {
+					s.handleControlIn(restarted.Wrap(opcodeKID, 3, nil), opcode, 0)
+				}
+				if got := s.Stats().HardResetIn; got != hardResetThreshold {
+					t.Fatalf("restarted server: HardResetIn = %d, want %d", got, hardResetThreshold)
+				}
+			})
+		}
+	}
+}
+
+// TestSpoofedSoftResetDoesNotStartRekey verifies that a SOFT_RESET on the next
+// key-id starts a rekey only when its tag is valid.
+func TestSpoofedSoftResetDoesNotStartRekey(t *testing.T) {
+	t.Parallel()
+	const opcode = proto.PControlSoftResetV1
+	opcodeKID := proto.PackOpcodeKID(opcode, 1)
+
+	for name, w := range controlWrapperPairs(t) {
+		t.Run(name, func(t *testing.T) {
+			// The manager is shut down, so an accepted SOFT_RESET stops at the
+			// log line instead of running a real rekey.
+			var logs bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&logs, nil))
+			mgr := workers.NewManager(context.Background(), log)
+			mgr.Shutdown()
+			s := &Session{log: log, workers: mgr, layers: newLayerTable(), slots: newSlotTable(), wrapper: w.client}
+			s.rekeyMgr = newRekeyManager(s, 0)
+
+			const started = "server-initiated rekey detected"
+			s.handleControlIn(w.peer(testStaticKey(2)).Wrap(opcodeKID, 1, nil), opcode, 1)
+			if strings.Contains(logs.String(), started) {
+				t.Fatal("spoofed SOFT_RESET started a rekey")
+			}
+			s.handleControlIn(w.peer(testStaticKey(1)).Wrap(opcodeKID, 1, nil), opcode, 1)
+			if !strings.Contains(logs.String(), started) {
+				t.Fatal("authentic SOFT_RESET did not start a rekey")
+			}
+		})
 	}
 }
 
