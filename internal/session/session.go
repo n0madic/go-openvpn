@@ -130,6 +130,8 @@ type Config struct {
 	// wedge" window observed in production logs. Set <= 0 to use
 	// the package default.
 	DataActivityFastWindow time.Duration
+	// DataPathProbe turns probeWatch on.
+	DataPathProbe bool
 
 	// PeerInfoVersion overrides the IV_VER field advertised in peer-info.
 	// Empty defaults to "2.6.0".
@@ -142,6 +144,14 @@ type Config struct {
 	HandshakeTracer trace.HandshakeTracer
 
 	Logger *slog.Logger
+}
+
+// stuckThreshold is DataActivityStuckThreshold or its default.
+func (c *Config) stuckThreshold() time.Duration {
+	if c.DataActivityStuckThreshold > 0 {
+		return c.DataActivityStuckThreshold
+	}
+	return dataActivityStuckThreshold
 }
 
 // controlWrapper authenticates (tls-auth) or encrypts+authenticates
@@ -218,6 +228,10 @@ type Session struct {
 	waitTCP            replyWait
 	waitUDP            replyWait
 	stallThreshold     atomic.Int64 // current threshold (time.Duration)
+
+	// probe is the state of probeWatch, nil if it is off. Set before the first
+	// data slot is installed, so handleDataIn needs no lock for it.
+	probe *pathProbe
 
 	// Packet-flow counters (lifetime). Sampled by statsLogger.
 	statsForwarded      atomic.Uint64 // delivered to ingressCh
@@ -388,6 +402,9 @@ func DialWithTransport(ctx context.Context, cfg Config, tr transport.PacketConn)
 		s.shutdown()
 		return nil, fmt.Errorf("session: build initial data slot: %w", err)
 	}
+	if cfg.DataPathProbe {
+		s.probe = newPathProbe(result.PushReply, cfg.stuckThreshold())
+	}
 	s.slots.Install(slot, true)
 	s.pushReply = result.PushReply
 	s.cipher = result.Cipher
@@ -426,6 +443,9 @@ func DialWithTransport(ctx context.Context, cfg Config, tr transport.PacketConn)
 		s.workers.Go("pingRestartWatch", s.pingRestartWatch)
 	}
 	s.workers.Go("dataActivityWatch", s.dataActivityWatch)
+	if s.probe != nil {
+		s.workers.Go("probeWatch", s.probeWatch)
+	}
 	s.workers.Go("hardResetWatch", s.hardResetWatch)
 	s.workers.Go("wakeDetectorWatch", s.wakeDetectorWatch)
 	s.workers.Go("statsLogger", s.statsLogger)
@@ -1118,6 +1138,13 @@ func (s *Session) handleDataIn(pkt []byte, kid uint8) {
 		// if the operator sees inbound PINGs but no inbound data, that's
 		// exactly the failure mode dataActivityWatch is built to catch.
 		s.log.Debug("keepalive PING received", "kid", kid)
+		return
+	}
+	// An answer to one of our probes is nobody else's business either: neither
+	// the user nor dataActivityWatch may take it for traffic.
+	if p := s.probe; p != nil && p.isAnswer(ip) {
+		data.PutOpenBuf(buf)
+		p.noteAnswer(now.UnixNano())
 		return
 	}
 	// Real (non-PING) inbound data — feed the data-liveness watchdog

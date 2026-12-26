@@ -27,9 +27,10 @@ import (
 // whether to echo client data, and exposes channels to observe inbound
 // PINGs/data and to inject server→client data packets.
 type keepaliveServer struct {
-	pingInterval int  // seconds; 0 = don't push
-	pingRestart  int  // seconds; 0 = don't push
-	echoData     bool // echo non-PING data back
+	pingInterval int    // seconds; 0 = don't push
+	pingRestart  int    // seconds; 0 = don't push
+	echoData     bool   // echo non-PING data back
+	gateway      string // pushed as route-gateway; "" = don't push
 
 	recvPing chan struct{}
 	recvData chan []byte
@@ -206,6 +207,9 @@ func (ks *keepaliveServer) run(
 	}
 	if ks.pingRestart > 0 {
 		pushReply += ",ping-restart " + itoa(uint32(ks.pingRestart))
+	}
+	if ks.gateway != "" {
+		pushReply += ",route-gateway " + ks.gateway
 	}
 
 	cs := tlsConn.ConnectionState()

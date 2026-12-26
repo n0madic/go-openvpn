@@ -493,3 +493,12 @@ func TestFireOnReconnectIsolatesHooks(t *testing.T) {
 		t.Errorf("caller's PushReply mutated by a hook: %+v", orig)
 	}
 }
+
+func TestSessionCfgDataPathProbe(t *testing.T) {
+	t.Parallel()
+	for _, enable := range []bool{false, true} {
+		if got := sessionCfg(&Config{DataPathProbe: enable}).DataPathProbe; got != enable {
+			t.Errorf("DataPathProbe: %v becomes %v", enable, got)
+		}
+	}
+}

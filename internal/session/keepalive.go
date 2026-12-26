@@ -149,34 +149,47 @@ func (s *Session) keepaliveLoop(ctx context.Context) {
 			if now.Sub(lastOut) < interval {
 				continue
 			}
-			slot := s.slots.Active()
-			if slot == nil {
+			kid, ok := s.sendOwn(ctx, "keepalive", proto.PingMagic[:])
+			if !ok {
 				continue
 			}
-			wire, err := slot.Seal(proto.PingMagic[:])
-			if err != nil {
-				s.log.Debug("keepalive seal failed", "err", err)
-				continue
-			}
-			werr := s.transport.WritePacket(ctx, wire)
-			data.ReleaseSealedBuf(wire)
-			if werr != nil {
-				s.statsOutboundErr.Add(1)
-				s.lastOutboundErrNs.Store(time.Now().UnixNano())
-				// Promote to WARN so the operator sees keepalive write
-				// failures without -v=debug. Recurring writes will
-				// surface in the next stats tick too.
-				s.log.Warn("keepalive WritePacket failed",
-					"err", werr,
-					"outbound_err_total", s.statsOutboundErr.Load(),
-				)
-				continue
-			}
-			s.statsOutboundOK.Add(1)
 			lastPingSent = now
-			s.log.Debug("keepalive PING sent", "kid", slot.KeyID)
+			s.log.Debug("keepalive PING sent", "kid", kid)
 		}
 	}
+}
+
+// sendOwn sends a data packet of ours, a PING or a probe, on the active slot. It
+// bypasses WriteCtx, so that such packets don't pass for user traffic. what goes
+// into the log.
+func (s *Session) sendOwn(ctx context.Context, what string, pkt []byte) (kid uint8, ok bool) {
+	slot := s.slots.Active()
+	if slot == nil {
+		return 0, false
+	}
+	wire, err := slot.Seal(pkt)
+	if err != nil {
+		s.log.Debug(what+" seal failed", "err", err)
+		return 0, false
+	}
+	werr := s.transport.WritePacket(ctx, wire)
+	data.ReleaseSealedBuf(wire)
+	if werr != nil && ctx.Err() != nil {
+		return 0, false // the session is being closed
+	}
+	if werr != nil {
+		s.statsOutboundErr.Add(1)
+		s.lastOutboundErrNs.Store(time.Now().UnixNano())
+		// WARN so the operator sees such failures without -v=debug. Recurring
+		// ones will surface in the next stats tick too.
+		s.log.Warn(what+" WritePacket failed",
+			"err", werr,
+			"outbound_err_total", s.statsOutboundErr.Load(),
+		)
+		return 0, false
+	}
+	s.statsOutboundOK.Add(1)
+	return slot.KeyID, true
 }
 
 // statsLogPeriod is how often statsLogger emits a packet-flow summary.
@@ -311,10 +324,7 @@ func (s *Session) dataActivityWatch(ctx context.Context) {
 	if warmupSteady <= 0 {
 		warmupSteady = dataActivityWarmup
 	}
-	thresholdSteady := s.cfg.DataActivityStuckThreshold
-	if thresholdSteady <= 0 {
-		thresholdSteady = dataActivityStuckThreshold
-	}
+	thresholdSteady := s.cfg.stuckThreshold()
 	warmupFast := s.cfg.DataActivityWarmupFast
 	if warmupFast <= 0 {
 		warmupFast = dataActivityWarmupFast
@@ -436,6 +446,19 @@ func sniffL4(pkt []byte) uint8 {
 	return 0
 }
 
+// isMulticast reports whether pkt goes to an IPv4 or IPv6 multicast address or to
+// 255.255.255.255. The rest of 240.0.0.0/4 is unicast: a server may well assign
+// tunnel addresses from it.
+func isMulticast(pkt []byte) bool {
+	switch {
+	case len(pkt) >= 20 && pkt[0]>>4 == 4:
+		return pkt[16]>>4 == 0xe || binary.BigEndian.Uint32(pkt[16:]) == 0xffffffff
+	case len(pkt) >= 40 && pkt[0]>>4 == 6:
+		return pkt[24] == 0xff
+	}
+	return false
+}
+
 // callsForReply reports whether the other end has to answer pkt, so that silence
 // means something. When in doubt it does, except for UDP: most of it may well be
 // one-way (syslog, metrics, media), so only DNS queries count there.
@@ -444,20 +467,17 @@ func callsForReply(pkt []byte) bool {
 	if len(pkt) < 20 || pkt[0]>>4 != 4 && pkt[0]>>4 != 6 {
 		return true // not IP
 	}
+	if isMulticast(pkt) {
+		return false // IGMP, mDNS, neighbour discovery, ...
+	}
 	// payload stays nil for a later IPv4 fragment: it has no L4 header.
 	var payload []byte
 	if pkt[0]>>4 == 4 {
-		if pkt[16] >= 224 {
-			return false // multicast (IGMP, mDNS, ...) or broadcast
-		}
 		hdrLen := int(pkt[0]&0x0f) * 4
 		if fragOffset := binary.BigEndian.Uint16(pkt[6:]) & 0x1fff; fragOffset == 0 && len(pkt) > hdrLen {
 			payload = pkt[hdrLen:]
 		}
 	} else if len(pkt) >= 40 {
-		if pkt[24] == 0xff {
-			return false // multicast (neighbour discovery, MLD, mDNS, ...)
-		}
 		payload = pkt[40:]
 	}
 	switch l4 {
@@ -503,13 +523,21 @@ func (w *replyWait) sent(at, lastIn int64, maxPause time.Duration) {
 	w.last.Store(at)
 }
 
+// pending returns how long the wait has lasted and how long ago the last packet
+// was sent. ok is false if there is nothing to wait for, or if the user has stopped
+// sending for maxPause.
+func (w *replyWait) pending(now, lastIn int64, maxPause time.Duration) (unanswered, sinceOut time.Duration, ok bool) {
+	last := w.last.Load()
+	unanswered, sinceOut = time.Duration(now-w.first.Load()), time.Duration(now-last)
+	return unanswered, sinceOut, last > lastIn && sinceOut < maxPause
+}
+
 // overdue reports whether the wait has reached threshold while the user is still
 // trying, i.e. sent the last packet less than half the threshold ago. That
 // leaves room for TCP retransmits, whose intervals double.
 func (w *replyWait) overdue(now, lastIn int64, threshold time.Duration) (unanswered, sinceOut time.Duration, ok bool) {
-	last := w.last.Load()
-	unanswered, sinceOut = time.Duration(now-w.first.Load()), time.Duration(now-last)
-	return unanswered, sinceOut, last > lastIn && unanswered >= threshold && sinceOut < threshold/2
+	unanswered, sinceOut, ok = w.pending(now, lastIn, threshold/2)
+	return unanswered, sinceOut, ok && unanswered >= threshold
 }
 
 // noteUserOutbound feeds the liveness timestamps with a packet the user sent at
@@ -517,6 +545,9 @@ func (w *replyWait) overdue(now, lastIn int64, threshold time.Duration) (unanswe
 func (s *Session) noteUserOutbound(pkt []byte, at time.Time) {
 	nowNs := at.UnixNano()
 	s.lastUserOutbound.Store(nowNs)
+	if s.probe != nil {
+		s.probe.noteSent(nowNs)
+	}
 	if !callsForReply(pkt) {
 		return
 	}
@@ -537,6 +568,9 @@ func (s *Session) noteUserOutbound(pkt []byte, at time.Time) {
 func (s *Session) noteDataInbound(pkt []byte, at time.Time) {
 	nowNs := at.UnixNano()
 	s.lastDataInbound.Store(nowNs)
+	if s.probe != nil {
+		s.probe.noteData(pkt, nowNs)
+	}
 	switch sniffL4(pkt) {
 	case l4ProtoTCP:
 		s.lastDataInboundTCP.Store(nowNs)

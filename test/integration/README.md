@@ -89,6 +89,7 @@ upstream in go-tun2net.
 | `TestRealTCPBackToBackRekey` | Five `Client.Rekey()` in a row over **TCP** right after the handshake: each one sends the last ACK of the previous key exchange first, without which the server drops the connection |
 | `TestRealRekeyFailsAfterAccept` | The server accepts a `Client.Rekey()` but its TLS packets are lost: the call ends with its ctx, and AutoReconnect replaces the session, whose control channel is dead by then |
 | `TestRealRekeyAbortedBeforeAnswer` | The same with every answer of the server lost until the call has ended: the server repeats its `SOFT_RESET`, the rekey is finished after all, and no ping is lost |
+| `TestRealProbeFindsDeadTunnel` | With `DataPathProbe` on and one-way UDP only: a healthy session lasts although nothing comes back; once the server drops everything for the client but its own PINGs, the unanswered probes end the session. Takes about 35s |
 | `TestRealTCPRefusedRekey` | OpenVPN 2.7.10+ (TCP/1199) refuses a `Client.Rekey()` right after the handshake: the call ends with its ctx, the session is unharmed, and a later rekey succeeds |
 
 ### SOCKS5 proxy CLI (`cmd/openvpn2socks/`)

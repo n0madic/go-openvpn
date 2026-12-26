@@ -313,6 +313,22 @@ type Config struct {
 	// MaxConsecutiveStalls > 0.
 	StableSessionThreshold time.Duration
 
+	// DataPathProbe makes the client check the tunnel with packets of its own
+	// (default false). It then sends the server a few small ICMP packets through
+	// the tunnel, right after connecting and whenever the user has been sending
+	// for 30s without receiving anything. If a server that used to answer them no
+	// longer does, and nothing else has arrived for 60s, the session ends with a
+	// RestartError. That is the only way to notice a dead tunnel that carries
+	// nothing but QUIC, VoIP or WireGuard, while the server's keepalive still
+	// comes through.
+	//
+	// Neither the packets nor the answers show up in Tunnel or an ingress
+	// handler, and none of them gets past the server. A server that never
+	// answers is left alone, and a tunnel without an IPv4 address is not
+	// checked. Don't turn it on for a server that answers ICMP only now and then:
+	// one-way traffic would then cost a reconnect about once a minute.
+	DataPathProbe bool
+
 	// PeerInfoVersion overrides the IV_VER value sent in the peer-info
 	// payload of KEY_METHOD 2. Empty defaults to "2.6.0". Use this to
 	// mimic specific OpenVPN versions when the server enforces a minimum.
@@ -805,6 +821,7 @@ func sessionCfg(cfg *Config) session.Config {
 		PeerInfoVersion:  cfg.PeerInfoVersion,
 		HandshakeTracer:  cfg.HandshakeTracer,
 		Logger:           cfg.Logger,
+		DataPathProbe:    cfg.DataPathProbe,
 	}
 }
 

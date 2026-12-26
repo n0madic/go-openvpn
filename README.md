@@ -31,6 +31,7 @@ TCP/IP stacks (gVisor netstack, Tailscale-style).
 | RESTART detection — surfaces as `*RestartError` from `Tunnel.Read/Write` | ✅ |
 | `Config.AutoReconnect` — transparently re-dials on server RESTART | ✅ |
 | Keepalive: sends server-negotiated `ping`, watches `ping-restart` (silence triggers `*RestartError`, AutoReconnect picks it up) | ✅ |
+| `Config.DataPathProbe` (off by default) — small ICMP probes to the server find a dead tunnel that carries only QUIC, VoIP or WireGuard | ✅ |
 | gVisor netstack adapter (`pkg/netstack/`) — userspace TCP/IP through the tunnel | ✅ |
 | `.ovpn` profile parser (`pkg/ovpn`) — converts standard OpenVPN config files into `*openvpn.Config` | ✅ |
 | Real-world tested: connects to ProtonVPN servers (AES-256-GCM, tls-crypt v1, auth-user-pass, no client cert) | ✅ |

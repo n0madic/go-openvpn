@@ -125,7 +125,7 @@ internal/session         Orchestrator. Goroutines per active session
                          key-id), rekeyWatch, controlChannelReader
                          (post-handshake RESTART/EXIT/INFO dispatcher),
                          keepaliveLoop, pingRestartWatch, dataActivityWatch,
-                         hardResetWatch, wakeDetectorWatch, statsLogger
+                         probeWatch, hardResetWatch, wakeDetectorWatch, statsLogger
                          (each watchdog's contract is in points 7-11).
                          Holds per-key-id slot + layer tables for rekey
                          transition windows.
@@ -394,7 +394,8 @@ internal/session         Orchestrator. Goroutines per active session
    and one-way UDP (syslog, metrics) next to a perfectly good tunnel drove
    openvpn2socks to its surrender exit within a minute. That is why DNS queries
    are the only UDP that counts; the price is that a wedge of a tunnel carrying
-   nothing but QUIC/VoIP/WireGuard goes unnoticed here. Known limit: a dead host
+   nothing but QUIC/VoIP/WireGuard goes unnoticed here (the opt-in
+   `probeWatch`, point 9b, is for that). Known limit: a dead host
    that is the only TCP destination in use looks exactly like dead TCP.
    **Adaptive two-phase threshold:** for the first `DataActivityFastWindow`
    (2min) after session-up it uses the tighter `DataActivityWarmupFast`
@@ -423,6 +424,34 @@ internal/session         Orchestrator. Goroutines per active session
    are Config-tunable (sub-second in tests). Don't unify with
    pingRestartWatch — independent by design so one fires no matter which
    signal is fake.
+
+9b. **`probeWatch` asks the server when the traffic says nothing.** If the user
+   has been sending for 30s and nothing has come back, it sends two ICMP echo
+   requests per second through the tunnel, both with TTL 1: one to the pushed
+   gateway, one to 192.0.2.1, which the server's kernel answers with "time
+   exceeded" even if it ignores pings. No answer and no data for 60s ⇒
+   `RestartError`. **Off by default**, `Config.DataPathProbe` turns it on
+   (`openvpn2socks` has no flag for it): it has not been tried with real providers,
+   and a server that answers ICMP only now and then costs one-way traffic a
+   reconnect about once a minute. The code is in `probe.go`. Rules to keep:
+   - **Silence counts only if the server has answered a probe in this session.**
+     Many networks filter ICMP; without this every one of them gets a restart
+     loop. Hence three rounds right after session-up and up to five more after
+     inbound data. The price: a session broken from the start goes unnoticed. Don't
+     carry the knowledge over from the previous session, one address may stand for
+     different servers.
+   - **Multicast and broadcast don't end the wait** (`noteData`): the server's own
+     kernel sends IPv6 router solicitations to every client, other clients mDNS and
+     NetBIOS. A dead tunnel went unnoticed because of that in the first run against
+     a real server.
+   - Probes go through `sendOwn`, not `WriteCtx`, and `handleDataIn` swallows the
+     answers before `noteDataInbound`. Otherwise an unanswered echo request would
+     make `dataActivityWatch` fire where ICMP is filtered, and an answer would hide
+     dead TCP from it. An answered probe never overrules `dataActivityWatch`.
+   - Always the steady threshold, so such a session has lived for 60s and does not
+     count towards `MaxConsecutiveStalls`.
+   - It checks the path to the server only. A blackhole behind it goes unnoticed,
+     because the server still answers. IPv4 only.
 
 10. **`handleDataIn` must NOT block on `ingressCh`.** The
     decrypt-and-forward path runs inside `session.readLoop`'s single
