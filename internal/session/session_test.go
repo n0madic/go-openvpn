@@ -1229,6 +1229,9 @@ type rekeyRecorder struct {
 	// stallAfterTLS loses everything the server sends on a new key-id's control
 	// channel once the client has finished the TLS handshake there.
 	stallAfterTLS bool
+	// mute loses everything the server sends on a new key-id's control channel.
+	mute  bool
+	stale *staleControlRecorder
 
 	mu          sync.Mutex
 	tlsIn       map[uint8]bool      // key-ids the server has sent TLS records on
@@ -1241,14 +1244,23 @@ type rekeyRecorder struct {
 }
 
 func newRekeyRecorder(c transport.PacketConn) *rekeyRecorder {
+	stale := &staleControlRecorder{PacketConn: c}
 	return &rekeyRecorder{
-		PacketConn: c,
+		PacketConn: stale,
+		stale:      stale,
 		tlsIn:      make(map[uint8]bool),
 		stalled:    make(map[uint8]bool),
 		dataIn:     map[uint8]bool{0: true},
 		dataOut:    make(map[uint8]time.Time),
 		controlIn:  map[uint8]bool{0: true},
 	}
+}
+
+// set changes the settings above.
+func (r *rekeyRecorder) set(change func(*rekeyRecorder)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	change(r)
 }
 
 func (r *rekeyRecorder) ReadPacket(ctx context.Context) ([]byte, error) {
@@ -1263,7 +1275,7 @@ func (r *rekeyRecorder) ReadPacket(ctx context.Context) ([]byte, error) {
 		switch {
 		case opcode.IsData():
 			r.dataIn[kid] = true
-		case r.stalled[kid]:
+		case r.stalled[kid], r.mute && kid != 0:
 			drop = true
 		default:
 			r.controlIn[kid] = true
@@ -1479,9 +1491,7 @@ func TestRekeyWaitsForSoftResetAck(t *testing.T) {
 	defer cancel()
 	sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, 0)
 
-	rec.mu.Lock()
-	rec.dropSoftResets = 1
-	rec.mu.Unlock()
+	rec.set(func(r *rekeyRecorder) { r.dropSoftResets = 1 })
 	if err := sess.Rekey(ctx); err != nil {
 		t.Fatalf("Rekey: %v", err)
 	}
@@ -1494,23 +1504,28 @@ func TestRekeyWaitsForSoftResetAck(t *testing.T) {
 }
 
 // TestRekeyGivesUp verifies that a rekey the server never finishes ends on its
-// own, whatever ctx the caller passes, and that data still flows after it. If the
-// server has not accepted the rekey, the next one works.
+// own, whatever ctx the caller passes. If the server has not accepted it, the
+// session goes on and the next rekey works. If it has, the old control channel is
+// dead and the session ends with a RestartError.
 func TestRekeyGivesUp(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		sabotage func(*rekeyRecorder)
 		timeout  time.Duration // of the caller's ctx, 0 = none
 		stage    string        // where the rekey gets stuck
+		accepted bool          // by the server
 	}{
 		"SOFT_RESET ignored": {
-			func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt }, 0, "TLS handshake",
+			func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt }, 0, "TLS handshake", false,
+		},
+		"SOFT_RESET ignored, caller deadline": {
+			func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt }, 5 * time.Second, "TLS handshake", false,
 		},
 		"server silent after TLS": {
-			func(r *rekeyRecorder) { r.stallAfterTLS = true }, 0, "KEY_METHOD 2",
+			func(r *rekeyRecorder) { r.stallAfterTLS = true }, 0, "KEY_METHOD 2", true,
 		},
 		"server silent after TLS, caller deadline": {
-			func(r *rekeyRecorder) { r.stallAfterTLS = true }, 5 * time.Second, "KEY_METHOD 2",
+			func(r *rekeyRecorder) { r.stallAfterTLS = true }, 5 * time.Second, "KEY_METHOD 2", true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1519,9 +1534,7 @@ func TestRekeyGivesUp(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, 0)
-				rec.mu.Lock()
-				tc.sabotage(rec)
-				rec.mu.Unlock()
+				rec.set(tc.sabotage)
 
 				rkCtx, limit := context.Background(), 5*time.Minute
 				if tc.timeout > 0 {
@@ -1541,13 +1554,15 @@ func TestRekeyGivesUp(t *testing.T) {
 					t.Fatalf("Rekey still running after %s", limit)
 				}
 
-				echoCheck(t, sess, []byte("after-failed-rekey"))
-				if rec.stallAfterTLS {
-					return // the server is on the new key-id and takes no other rekey
+				if tc.accepted {
+					checkRestarting(t, sess, rec)
+					return
 				}
-				rec.mu.Lock()
-				rec.dropSoftResets = 0
-				rec.mu.Unlock()
+				if err := sess.CloseErr(); err != nil {
+					t.Fatalf("session closed after a refused rekey: %v", err)
+				}
+				echoCheck(t, sess, []byte("after-refused-rekey"))
+				rec.set(func(r *rekeyRecorder) { r.dropSoftResets = 0 })
 				if err := sess.Rekey(ctx); err != nil {
 					t.Fatalf("next Rekey: %v", err)
 				}
@@ -1555,6 +1570,113 @@ func TestRekeyGivesUp(t *testing.T) {
 			})
 		})
 	}
+}
+
+// checkRestarting verifies that a failed rekey has closed the session for a
+// restart, and that nothing was sent on the old key-id's control channel, not even
+// EXIT.
+func checkRestarting(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
+	t.Helper()
+	time.Sleep(time.Second) // more than Close spends on an EXIT nobody answers
+	var re *session.RestartError
+	if err := sess.CloseErr(); !errors.As(err, &re) || !strings.Contains(re.Reason, "rekey failed") {
+		t.Fatalf("CloseErr: got %v, want a RestartError for the failed rekey", err)
+	}
+	if !sess.IsClosed() {
+		t.Error("session is still open")
+	}
+	if _, err := sess.Write([]byte("too-late")); !errors.As(err, &re) {
+		t.Errorf("Write: got %v, want the RestartError", err)
+	}
+	if stale := rec.stale.stalePackets(); len(stale) > 0 {
+		t.Errorf("control packets on a retired key-id: %v", stale)
+	}
+}
+
+// TestRekeyAbortedBeforeAnswer verifies what becomes of a rekey that ends before
+// the client learns that the server has accepted it. The server repeats its own
+// SOFT_RESET, so the client answers it like a rekey the server has started. That
+// one either succeeds, or it costs the session like any other.
+func TestRekeyAbortedBeforeAnswer(t *testing.T) {
+	t.Parallel()
+	for name, stall := range map[string]bool{"server finishes": false, "server silent after TLS": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, 0)
+				rec.set(func(r *rekeyRecorder) { r.mute, r.stallAfterTLS = true, stall })
+
+				rkCtx, rkCancel := context.WithTimeout(ctx, time.Second)
+				defer rkCancel()
+				if err := sess.Rekey(rkCtx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Rekey: got %v, want a timeout", err)
+				}
+				if err := sess.CloseErr(); err != nil {
+					t.Fatalf("session closed without a sign from the server: %v", err)
+				}
+				echoCheck(t, sess, []byte("after-aborted-rekey"))
+				rec.set(func(r *rekeyRecorder) { r.mute = false })
+
+				if stall {
+					time.Sleep(5 * time.Minute)
+					checkRestarting(t, sess, rec)
+					return
+				}
+				time.Sleep(time.Minute)
+				echoCheck(t, sess, []byte("after-server-rekey"))
+				rec.waitDataOut(t, 1, time.Second)
+				if err := sess.Rekey(ctx); err != nil {
+					t.Fatalf("next Rekey: %v", err)
+				}
+				echoCheck(t, sess, []byte("after-next-rekey"))
+			})
+		})
+	}
+}
+
+// TestCloseDuringRekey verifies that closing the session while a rekey is halfway
+// through stays a plain close: a RestartError would make AutoReconnect dial again.
+func TestCloseDuringRekey(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, 0)
+		rec.set(func(r *rekeyRecorder) { r.stallAfterTLS = true })
+		done := make(chan error, 1)
+		go func() { done <- sess.Rekey(ctx) }()
+		time.Sleep(10 * time.Second)
+		_ = sess.Close()
+		if err := <-done; err == nil {
+			t.Error("Rekey succeeded on a closed session")
+		}
+		time.Sleep(time.Second)
+		if err := sess.CloseErr(); err != nil {
+			t.Errorf("CloseErr: got %v, want nil", err)
+		}
+	})
+}
+
+// TestWriteReportsRestartAfterFailedRekey verifies that a write which had to rekey
+// first gets the RestartError when that rekey costs the session. The Tunnel
+// reconnects on it and repeats the write; a timeout it would pass on to the caller.
+func TestWriteReportsRestartAfterFailedRekey(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, 0)
+		rec.set(func(r *rekeyRecorder) { r.stallAfterTLS = true })
+		session.ExhaustActiveSlot(t, sess)
+		_, err := sess.Write([]byte("needs-new-key"))
+		var re *session.RestartError
+		if !errors.As(err, &re) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Write: got %v, want a RestartError that is no timeout", err)
+		}
+		checkRestarting(t, sess, rec)
+	})
 }
 
 // TestRekeyServerKeepsOldKey verifies that data on the old key is accepted for
@@ -1660,8 +1782,12 @@ func runRekeyAwareServer(
 	// (S_SENT_KEY && reliable_empty), and the server itself keeps sending on the
 	// old key for keyHold more (tls_select_encryption_key).
 	installSlot := func(layer *reliable.Layer, s *data.Slot) {
-		for layer.QueueLen() > 0 && pumpCtx.Err() == nil {
-			time.Sleep(time.Millisecond)
+		for layer.QueueLen() > 0 {
+			select {
+			case <-pumpCtx.Done():
+				return
+			case <-time.After(time.Millisecond):
+			}
 		}
 		state.mu.Lock()
 		defer state.mu.Unlock()
@@ -1871,6 +1997,10 @@ func runRekeyAwareServer(
 				}
 				installLayer(kid, newLayer)
 				startWriter(newLayer)
+				// The server answers with a SOFT_RESET of its own (ssl.c, S_INITIAL).
+				if err := newLayer.SendHardReset(proto.PControlSoftResetV1); err != nil {
+					return
+				}
 				// Spawn a server-side rekey handshake.
 				go func(l *reliable.Layer, k uint8) {
 					if err := runServerHandshake(l, k, false); err != nil {

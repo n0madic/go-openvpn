@@ -87,6 +87,8 @@ upstream in go-tun2net.
 | `TestRealRekey` | Three `Client.Rekey()` soft-resets under a ping every 10ms: no ping is lost, and data moves to the new key-id only after the server has used it |
 | `TestRealTCPServerInitiatedRekey` | Three **server-initiated** rekeys over **TCP** (TCP/1198, `reneg-sec 5`) without a lost ping or the server dropping the connection — over TCP any stray control packet on the old key-id is a fatal TLS error |
 | `TestRealTCPBackToBackRekey` | Five `Client.Rekey()` in a row over **TCP** right after the handshake: each one sends the last ACK of the previous key exchange first, without which the server drops the connection |
+| `TestRealRekeyFailsAfterAccept` | The server accepts a `Client.Rekey()` but its TLS packets are lost: the call ends with its ctx, and AutoReconnect replaces the session, whose control channel is dead by then |
+| `TestRealRekeyAbortedBeforeAnswer` | The same with every answer of the server lost until the call has ended: the server repeats its `SOFT_RESET`, the rekey is finished after all, and no ping is lost |
 | `TestRealTCPRefusedRekey` | OpenVPN 2.7.10+ (TCP/1199) refuses a `Client.Rekey()` right after the handshake: the call ends with its ctx, the session is unharmed, and a later rekey succeeds |
 
 ### SOCKS5 proxy CLI (`cmd/openvpn2socks/`)
@@ -132,7 +134,8 @@ by `TestRealTLSAuthKeyDirectionNormal` and, as the mismatch targets, by
 service) with `reneg-sec 5`, so the server itself starts a rekey every few
 seconds. OpenVPN treats every soft TLS error as fatal on TCP but only logs it on
 UDP, so rekey protocol slips show up here and nowhere else. Exercised by
-`TestRealTCPServerInitiatedRekey` and `TestRealTCPBackToBackRekey`.
+`TestRealTCPServerInitiatedRekey`, `TestRealTCPBackToBackRekey` and the
+`TestRealRekey*` tests for failed rekeys.
 
 `server-tcp-27.conf` — the tls-crypt server on **TCP/1199** (`openvpn-tcp-27`
 service), built on `alpine:3.25` for OpenVPN **2.7.10+**, with `reneg-sec 0` and

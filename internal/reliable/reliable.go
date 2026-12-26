@@ -123,6 +123,7 @@ type Layer struct {
 	keyID           uint8
 	remoteSessionID uint64
 	remoteKnown     bool
+	peerSeen        bool // a packet from the peer has arrived, see PeerSeen
 
 	// outbound state
 	nextTxPID uint32
@@ -274,6 +275,15 @@ func (l *Layer) RemoteSessionID() (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.remoteSessionID, l.remoteKnown
+}
+
+// PeerSeen reports whether the peer has sent anything on this layer, be it an ACK
+// or a packet of its own. On a rekey that means it has moved to the new key-id.
+// The answer is final once the layer is closed.
+func (l *Layer) PeerSeen() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.peerSeen
 }
 
 // SetRemoteSessionID pre-seeds the peer's session-id. Used by rekey to
@@ -442,6 +452,7 @@ func (l *Layer) HandleInbound(in InPacket) error {
 	} else if in.SessionID != l.remoteSessionID {
 		return ErrSessionIDMismatch
 	}
+	l.peerSeen = true
 
 	if in.Opcode == proto.PAckV1 {
 		l.handleAcksLocked(in.Ack.Acks)

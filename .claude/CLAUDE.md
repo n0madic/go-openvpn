@@ -283,6 +283,18 @@ internal/session         Orchestrator. Goroutines per active session
    at once when the old one is younger than the window. So `slotTable` has two
    roles: `Active()` is only for sealing outbound data; anything about the
    control channel or the next key-id needs `Newest()`/`NewestKID()`.
+5d. **A rekey that fails after the server has accepted it costs the session.** The
+   server has left the old key-id, so there is no control channel any more: no
+   further rekey, no RESTART or EXIT in either direction, only data on the old key.
+   `softReset` then closes with a `RestartError`, whoever started the rekey and even
+   if only the caller's ctx ran out. If the server never answered (2.7.10+ refusing,
+   see point 5), the session is fine and must stay up. The two are told apart by
+   `reliable.Layer.PeerSeen`: has any packet with the server's session-id arrived on
+   the new key-id. Don't take a server-started rekey as proof: a `SOFT_RESET` for a
+   key-id without a layer gets no session-id check, so another holder of a shared
+   tls-auth/tls-crypt key can forge it. An abort before the answer needs no special
+   care: the server repeats its own `SOFT_RESET`, which starts `AnswerSoftReset`.
+   `rekeyWatch` is stricter: a scheduled rekey that fails always restarts.
 6. **OpenVPN PEM header for tls-crypt static key uses lowercase `key`**:
    `-----BEGIN OpenVPN Static key V1-----`. Both cases are accepted on
    read but emit with lowercase.

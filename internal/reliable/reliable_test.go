@@ -533,6 +533,45 @@ func TestFlushAcksAborts(t *testing.T) {
 	}
 }
 
+// TestPeerSeen verifies that only a packet with the peer's session-id on an open
+// layer counts, not the session-id a rekey inherits.
+func TestPeerSeen(t *testing.T) {
+	t.Parallel()
+	const peerSID = 2
+	ack := InPacket{Opcode: proto.PAckV1, SessionID: peerSID}
+	control := InPacket{Opcode: proto.PControlSoftResetV1, SessionID: peerSID}
+	for name, tc := range map[string]struct {
+		prepare func(*Layer)
+		in      []InPacket
+		want    bool
+	}{
+		"nothing":            {nil, nil, false},
+		"ACK":                {nil, []InPacket{ack}, true},
+		"control packet":     {nil, []InPacket{control}, true},
+		"foreign session-id": {nil, []InPacket{{Opcode: proto.PAckV1, SessionID: 3}}, false},
+		"after Close":        {func(l *Layer) { _ = l.Close() }, []InPacket{ack}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := New(Config{LocalSessionID: 1, InitialKeyID: 1})
+			defer func() { _ = l.Close() }()
+			l.SetRemoteSessionID(peerSID)
+			if err := l.SendHardReset(proto.PControlSoftResetV1); err != nil {
+				t.Fatal(err)
+			}
+			if tc.prepare != nil {
+				tc.prepare(l)
+			}
+			for _, in := range tc.in {
+				_ = l.HandleInbound(in) // some are meant to be refused
+			}
+			if got := l.PeerSeen(); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestReadAfterCloseReturnsEOF(t *testing.T) {
 	t.Parallel()
 	l := New(Config{LocalSessionID: 1})

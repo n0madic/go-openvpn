@@ -212,10 +212,11 @@ func outboundHold(reneg, transitionWindow time.Duration) time.Duration {
 // secret since both sides drive the same TLS handshake and EKM export.
 // PUSH_REPLY is NOT re-sent — pushed options remain session-scoped.
 //
-// It takes rekeyTimeout at most. If it fails, data stays on the current key. That
-// is harmless as long as the server has not accepted the SOFT_RESET. Once it has,
-// it no longer takes control packets on the old key-id, so the session can neither
-// rekey again nor hear from the server; only rekeyWatch restarts it then.
+// It takes rekeyTimeout at most. What a failure means depends on the server. If it
+// has not accepted the SOFT_RESET, the session goes on with the current key and may
+// rekey again later. If it has, it takes no control packets on the old key-id any
+// more, so the session could neither rekey again nor hear from the server. It is
+// closed with a RestartError then, even if it was only ctx that ended the rekey.
 func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	return m.softReset(ctx, false)
 }
@@ -306,7 +307,13 @@ func (m *rekeyManager) softReset(ctx context.Context, serverStarted bool) error 
 		return err
 	}); err != nil {
 		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: %w", err)
+		err = fmt.Errorf("rekey: %w", err)
+		// A Close during the rekey ends up here too and must not turn into a
+		// restart.
+		if newLayer.PeerSeen() && !s.closed.Load() {
+			s.restartHalfwayRekeyed(oldKID, err)
+		}
+		return err
 	}
 
 	// 7. The new slot accepts inbound data from now on, and the new TLS conn
@@ -328,6 +335,18 @@ func (m *rekeyManager) softReset(ctx context.Context, serverStarted bool) error 
 	// 8. Move outbound to the new slot and drop the old one in the background.
 	m.startTransition(oldSlot, newSlot)
 	return nil
+}
+
+// restartHalfwayRekeyed closes the session after a rekey that failed when the server
+// had already moved to the new key-id.
+func (s *Session) restartHalfwayRekeyed(oldKID uint8, err error) {
+	const reason = "rekey failed after the server had accepted it"
+	s.log.Warn(reason+", restarting the session", "err", err)
+	s.setCloseErr(&RestartError{Reason: reason + ": " + err.Error()})
+	// Close would send its EXIT on the old key-id, where the server takes nothing
+	// any more, and wait for the ACK.
+	s.retireLayer(oldKID)
+	s.closeAsync(reason)
 }
 
 // startTransition runs finishTransition in the background, in place of the one of

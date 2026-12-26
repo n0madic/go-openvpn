@@ -1449,8 +1449,10 @@ func (c *Client) UnderlayRemoteAddr() net.Addr { return c.session().UnderlayRemo
 //
 // Rekey fails when ctx is done, or after two minutes at the latest; the latter is
 // a context.DeadlineExceeded too, even if ctx has no deadline. If the server had
-// accepted the rekey by then, data still flows on the current key, but another
-// Rekey can't succeed; RequestRestart gets a fresh session.
+// accepted the rekey by then, the session is of no further use, since the server has
+// dropped the old control channel. It ends with a RestartError: AutoReconnect
+// replaces it, and without AutoReconnect the tunnel is closed. So don't give ctx a
+// shorter deadline than a full handshake may need.
 func (c *Client) Rekey(ctx context.Context) error { return c.session().Rekey(ctx) }
 
 // Logger returns the slog.Logger configured for this client. Hook consumers

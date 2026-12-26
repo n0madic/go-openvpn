@@ -673,6 +673,11 @@ func (s *Session) rekeyForExhaustedSlot(old *data.Slot) (*data.Slot, error) {
 	defer cancel()
 	err := s.rekeyMgr.PerformSoftReset(rkCtx)
 	if err != nil && !errors.Is(err, ErrRekeyInProgress) {
+		// If the failed rekey has cost us the session, say so: the Tunnel then
+		// reconnects and repeats the write instead of reporting a timeout.
+		if closeErr := s.CloseErr(); closeErr != nil {
+			return nil, closeErr
+		}
 		return nil, fmt.Errorf("session: forced rekey: %w", err)
 	}
 	// PerformSoftReset returns once the new slot is installed (Active then
