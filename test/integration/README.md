@@ -6,9 +6,10 @@ simulator can't (since the simulator only implements the same spec we
 coded against).
 
 The Docker image is pinned to `alpine:3.23`, the newest Alpine release that
-ships OpenVPN **2.6.x** (2.6.23 at the time of writing). To try OpenVPN 2.7.x,
-change the Dockerfile to `FROM alpine:3.25`; since 2.7.10 `TestRealRekey` is
-expected to fail there, because the server refuses a rekey that soon after the
+ships OpenVPN **2.6.x** (2.6.23 at the time of writing). Only the
+`openvpn-tcp-27` server runs OpenVPN 2.7.x (`alpine:3.25`). To run everything on
+2.7.x, set `ALPINE_VERSION=3.25` in the Dockerfile; since 2.7.10 `TestRealRekey`
+is expected to fail there, because the server refuses a rekey that soon after the
 handshake (see `Client.Rekey`).
 
 ## Requirements
@@ -100,8 +101,9 @@ through the SOCKS5 proxy).
 | `TestRealCipherNegotiation` | NCP: client pins AES-256-GCM / CHACHA20-POLY1305 / AES-128-GCM in turn, server agrees |
 | `TestRealPingGateway` | Full data path: AEAD seal/open round-trip via the actual TUN device + container kernel ICMP responder |
 | `TestRealExitNotify` | `Client.Close()` makes the server log `CC-EEN exit message received by peer` (explicit-exit-notify is reaching the wire) |
-| `TestRealRekey` | `Client.Rekey()` triggers a soft-reset; data continues to flow under the new key-id |
-| `TestRealTCPServerInitiatedRekey` | Three **server-initiated** rekeys over **TCP** (TCP/1198, `reneg-sec 5`) without the server dropping the connection — over TCP any stray control packet on the old key-id is a fatal TLS error |
+| `TestRealRekey` | Three `Client.Rekey()` soft-resets under a ping every 10ms: no ping is lost, and data moves to the new key-id only after the server has used it |
+| `TestRealTCPServerInitiatedRekey` | Three **server-initiated** rekeys over **TCP** (TCP/1198, `reneg-sec 5`) without a lost ping or the server dropping the connection — over TCP any stray control packet on the old key-id is a fatal TLS error |
+| `TestRealTCPRefusedRekey` | OpenVPN 2.7.10+ (TCP/1199) refuses a `Client.Rekey()` right after the handshake: the call ends with its ctx, the session is unharmed, and a later rekey succeeds |
 
 ### Userspace netstack adapter (`pkg/netstack/`)
 
@@ -126,7 +128,7 @@ docker server, then drives it from an in-process SOCKS5 client.
 
 ## Server configuration
 
-Four servers share one Docker image (config path selected by `$OVPN_CONFIG`):
+Five servers share one Dockerfile (config path selected by `$OVPN_CONFIG`):
 
 `server.conf` — mTLS + tls-crypt-v1 on UDP/1194 (the primary server used by the
 core, netstack and socks5 suites):
@@ -153,6 +155,11 @@ service) with `reneg-sec 5`, so the server itself starts a rekey every few
 seconds. OpenVPN treats every soft TLS error as fatal on TCP but only logs it on
 UDP, so rekey protocol slips show up here and nowhere else. Exercised by
 `TestRealTCPServerInitiatedRekey`.
+
+`server-tcp-27.conf` — the tls-crypt server on **TCP/1199** (`openvpn-tcp-27`
+service), built on `alpine:3.25` for OpenVPN **2.7.10+**, with `reneg-sec 0` and
+`hand-window 10`. Such a server ignores a client's rekey request until 10s after
+the previous key exchange. Exercised by `TestRealTCPRefusedRekey`.
 
 ## PKI structure
 

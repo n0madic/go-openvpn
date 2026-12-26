@@ -10,28 +10,52 @@ import (
 	"github.com/n0madic/go-openvpn/internal/reliable"
 )
 
-// slotTable owns up to two AEAD data Slots indexed by key-id. Only one slot
-// is "active" for outbound at a time; the previous slot is kept for inbound
-// during the transition window after a rekey.
+// slotTable owns up to two AEAD data Slots indexed by key-id. Inbound data is
+// accepted on both during the transition window after a rekey. Two roles are
+// tracked separately, because outbound data stays on the old key for a while
+// after a rekey (see rekeyManager.finishTransition):
+//   - active: the slot outbound data is sealed with;
+//   - newest: the slot of the last finished key exchange. Its key-id is also the
+//     one of the live control channel and the base for the next rekey.
 type slotTable struct {
 	mu     sync.RWMutex
 	byKID  map[uint8]*data.Slot
-	active atomic.Uint32 // current outbound key-id (0..7)
+	active atomic.Uint32 // key-id (0..7)
+	newest atomic.Uint32 // key-id (0..7)
 }
 
 func newSlotTable() *slotTable {
 	return &slotTable{byKID: make(map[uint8]*data.Slot)}
 }
 
-// Install registers a slot under its key-id. If makeActive is true, the slot
-// becomes the outbound target.
+// Install registers a slot under its key-id as the newest one. If makeActive is
+// true, the slot also becomes the outbound target; otherwise that takes a later
+// Activate.
 func (t *slotTable) Install(s *data.Slot, makeActive bool) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.byKID[s.KeyID] = s
-	t.mu.Unlock()
+	t.newest.Store(uint32(s.KeyID))
 	if makeActive {
 		t.active.Store(uint32(s.KeyID))
 	}
+}
+
+// Activate makes s the outbound target and reports whether that changed
+// anything. No-op unless s is the newest slot, so a late timer of an earlier
+// rekey cannot move outbound back.
+func (t *slotTable) Activate(s *data.Slot) bool {
+	kid := uint32(s.KeyID)
+	// Lock-free exit for the per-packet call in handleDataIn.
+	if kid == t.active.Load() || kid != t.newest.Load() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if kid != t.newest.Load() || t.byKID[s.KeyID] != s {
+		return false
+	}
+	return t.active.Swap(kid) != kid
 }
 
 // RetireIf removes the slot for kid only if it is still the exact object the
@@ -53,11 +77,29 @@ func (t *slotTable) Get(kid uint8) *data.Slot {
 	return t.byKID[kid]
 }
 
-// Active returns the slot to use for outbound packets.
-func (t *slotTable) Active() *data.Slot { return t.Get(uint8(t.active.Load())) }
+// Active returns the slot to use for outbound packets. A slot that ran out of
+// packet-ids cannot seal anything more, so if there is a newer one, outbound
+// moves to it right away.
+func (t *slotTable) Active() *data.Slot {
+	// One critical section for both reads: the old slot may be retired right
+	// after outbound has left it.
+	t.mu.RLock()
+	slot := t.byKID[uint8(t.active.Load())]
+	t.mu.RUnlock()
+	if slot != nil && slot.SendPID() >= data.PacketIDRekeyThreshold {
+		if newest := t.Newest(); newest != nil && newest != slot {
+			t.Activate(newest)
+			return newest
+		}
+	}
+	return slot
+}
 
-// ActiveKID returns the key-id of the active outbound slot.
-func (t *slotTable) ActiveKID() uint8 { return uint8(t.active.Load()) }
+// Newest returns the slot of the last finished key exchange.
+func (t *slotTable) Newest() *data.Slot { return t.Get(t.NewestKID()) }
+
+// NewestKID returns the key-id of the last finished key exchange.
+func (t *slotTable) NewestKID() uint8 { return uint8(t.newest.Load()) }
 
 // Retire removes the slot for the given key-id. No-op if absent.
 func (t *slotTable) Retire(kid uint8) {

@@ -337,6 +337,7 @@ through `transport.MemoryPair`. The session_test exercises:
 - ≥6 second loss/reorder soak (10% loss, 50% reorder) on the reliability layer
 - One soft-reset rekey cycle with echo before/after
 - Three consecutive rekey cycles (key-id rotation 0→1→2→3) with echo through each
+- Rekeys under a continuous packet stream without a single lost packet
 
 ### Real-server interop (Docker, `test/integration/`)
 
@@ -345,10 +346,10 @@ cd test/integration
 make all   # pki + up + wait + test + down
 ```
 
-Brings up an actual OpenVPN 2.6.x server in Docker (pinned to `alpine:3.23`)
-and runs the client against it. Tests cover: handshake, ICMP echo through
-the data channel, NCP cipher pinning for all three AEAD variants, a full
-soft-reset rekey cycle with end-to-end ping verification,
+Brings up actual OpenVPN 2.6.x servers in Docker (pinned to `alpine:3.23`), plus
+one on 2.7.x for its rekey refusal, and runs the client against them. Tests
+cover: handshake, ICMP echo through the data channel, NCP cipher pinning for all
+three AEAD variants, client- and server-initiated rekeys without packet loss,
 explicit-exit-notify (`Close()` triggers the server's
 `CC-EEN exit message received` marker). The userspace TCP/IP path
 (socat echo on `10.8.0.1:8080` through the tunnel) is exercised end-to-end by

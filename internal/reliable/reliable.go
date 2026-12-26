@@ -149,8 +149,8 @@ type Layer struct {
 	// blocked Write can resume. Bound to l.mu.
 	queueCond *sync.Cond
 
-	// Signalled when remoteKnown transitions to true so a Write waiting
-	// for the peer's hard-reset can proceed. Bound to l.mu.
+	// Signalled when peerReadyLocked may have become true so a Write waiting
+	// for the peer's reset or its ACK can proceed. Bound to l.mu.
 	remoteCond *sync.Cond
 
 	outbound chan OutPacket
@@ -390,22 +390,12 @@ func (l *Layer) HandleInbound(in InPacket) error {
 	}
 
 	if in.Opcode == proto.PAckV1 {
-		for _, ack := range in.Ack.Acks {
-			delete(l.txQueue, ack)
-			l.bumpHigherACKsLocked(ack)
-		}
-		l.queueCond.Broadcast()
+		l.handleAcksLocked(in.Ack.Acks)
 		return nil
 	}
 
 	// Piggybacked inbound acks: they acknowledge our outbound packets.
-	for _, ack := range in.Payload.Acks {
-		delete(l.txQueue, ack)
-		l.bumpHigherACKsLocked(ack)
-	}
-	if len(in.Payload.Acks) > 0 {
-		l.queueCond.Broadcast()
-	}
+	l.handleAcksLocked(in.Payload.Acks)
 
 	// Deduplicate by msg_pid.
 	msgPID := in.Payload.MessagePID
@@ -448,6 +438,20 @@ func (l *Layer) HandleInbound(in InPacket) error {
 	}
 	l.addPendingAckLocked(msgPID)
 	return nil
+}
+
+// handleAcksLocked removes acknowledged packets from txQueue and wakes the
+// writers that may have been waiting for that. Caller must hold mu.
+func (l *Layer) handleAcksLocked(acks []uint32) {
+	if len(acks) == 0 {
+		return
+	}
+	for _, ack := range acks {
+		delete(l.txQueue, ack)
+		l.bumpHigherACKsLocked(ack)
+	}
+	l.queueCond.Broadcast()
+	l.remoteCond.Broadcast()
 }
 
 // bumpHigherACKsLocked credits an inbound ACK for msgPID=acked toward
@@ -500,29 +504,41 @@ func (l *Layer) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// peerReadyLocked reports whether the peer is ready for TLS data. On the initial
+// handshake that is once its session-id is known, i.e. HARD_RESET_SERVER has
+// arrived. On a rekey the session-id is known from the start, so what counts is
+// the ACK of our SOFT_RESET (always msg_pid 0), as in OpenVPN (ssl.c,
+// S_PRE_START && reliable_empty): until the peer has accepted the reset it is on
+// the old key-id, and any other control packet on the new one is a "key IDs out
+// of sync" error. Caller must hold mu.
+func (l *Layer) peerReadyLocked() bool {
+	if first, ok := l.txQueue[0]; ok && first.opcode == proto.PControlSoftResetV1 {
+		return false
+	}
+	return l.remoteKnown
+}
+
 // Write implements io.Writer for crypto/tls. Chunks input into TLSChunkSize
 // pieces, each becoming a P_CONTROL_V1 packet. Blocks while the outbound
 // queue is full, waiting on acks to drain it. Also blocks the very first
-// chunk until the peer's hard-reset has arrived, so the wire flow is the
-// strict 4-way (HARD_RESET_CLIENT → HARD_RESET_SERVER → ACK → first TLS
+// chunk until the peer is ready for it (peerReadyLocked), so the wire flow is
+// the strict 4-way (HARD_RESET_CLIENT → HARD_RESET_SERVER → ACK → first TLS
 // fragment) that some servers (e.g. ProtonVPN) demand.
 func (l *Layer) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// Block until peer's session-id is known (HARD_RESET_SERVER received).
-	// This adds the synchronization step that strict servers require.
 	// readClosed must also break the wait: when the read side is torn
 	// down (e.g. ctx-cancelled TLS handshake, peer EXIT mid-handshake)
-	// HARD_RESET_SERVER will never arrive and waiting on remoteKnown
-	// would leak this goroutine forever.
-	for !l.remoteKnown && !l.closed && !l.readClosed {
+	// the peer's answer will never arrive and waiting for it would leak
+	// this goroutine forever.
+	for !l.peerReadyLocked() && !l.closed && !l.readClosed {
 		l.remoteCond.Wait()
 	}
 	// closed wins over readClosed so the full-Close path keeps surfacing
 	// ErrClosed (existing public contract). A read-only close that does
 	// not also flip l.closed reports the recorded readErr — usually the
 	// cause the TLS handshake was aborted with.
-	if !l.remoteKnown && l.readClosed && !l.closed {
+	if !l.peerReadyLocked() && l.readClosed && !l.closed {
 		if l.readErr != nil {
 			return 0, l.readErr
 		}

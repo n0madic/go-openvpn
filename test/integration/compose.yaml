@@ -1,6 +1,6 @@
-# docker compose v2 file for the OpenVPN 2.6 integration-test servers.
+# docker compose v2 file for the OpenVPN integration-test servers.
 #
-# Four openvpn servers share the same image:
+# Five openvpn servers share the same Dockerfile, all on OpenVPN 2.6 but the last:
 #   - openvpn         — mTLS + tls-crypt v1 on UDP/1194 (the primary server
 #                       used by the core, netstack and socks5 suites)
 #   - openvpn-tlsauth — mTLS + tls-auth (HMAC-only) on UDP/1196, server
@@ -11,6 +11,8 @@
 #   - openvpn-tcp     — mTLS + tls-crypt v1 on TCP/1198 with reneg-sec 5
 #                       (server-initiated rekey over a link where every soft
 #                       TLS error is fatal)
+#   - openvpn-tcp-27  — mTLS + tls-crypt v1 on TCP/1199, OpenVPN 2.7.10+, which
+#                       refuses a rekey soon after the previous key exchange
 # Each container needs /dev/net/tun and NET_ADMIN to bring up its tun0
 # interface. On Docker Desktop for macOS, the embedded Linux VM provides tun.
 services:
@@ -97,6 +99,31 @@ services:
     volumes:
       - ./pki:/etc/openvpn/pki:ro
       - ./server-tcp.conf:/etc/openvpn/server-tcp.conf:ro
+    restart: "no"
+    healthcheck:
+      test: ["CMD-SHELL", "test -e /dev/net/tun"]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+
+  openvpn-tcp-27:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ALPINE_VERSION: "3.25"
+    container_name: go-openvpn-test-server-tcp-27
+    environment:
+      - OVPN_CONFIG=/etc/openvpn/server-tcp-27.conf
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "1199:1199/tcp"
+    volumes:
+      - ./pki:/etc/openvpn/pki:ro
+      - ./server-tcp-27.conf:/etc/openvpn/server-tcp-27.conf:ro
     restart: "no"
     healthcheck:
       test: ["CMD-SHELL", "test -e /dev/net/tun"]

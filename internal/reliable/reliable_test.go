@@ -536,6 +536,95 @@ func TestWriteUnblockedByCloseReadNilErr(t *testing.T) {
 	}
 }
 
+// TestWriteWaitsForSoftResetAck verifies that on a rekey, where the peer's
+// session-id is known from the start, TLS data is held back until the peer has
+// acknowledged the SOFT_RESET.
+func TestWriteWaitsForSoftResetAck(t *testing.T) {
+	t.Parallel()
+	const peerSID = 2
+	l := New(Config{LocalSessionID: 1, InitialKeyID: 1})
+	l.SetRemoteSessionID(peerSID)
+	if err := l.SendHardReset(proto.PControlSoftResetV1); err != nil {
+		t.Fatal(err)
+	}
+	if out := <-l.Outbound(); out.Opcode != proto.PControlSoftResetV1 {
+		t.Fatalf("first packet is %v, want SOFT_RESET", out.Opcode)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := l.Write([]byte("client hello"))
+		done <- err
+	}()
+	// The peer's own SOFT_RESET without an ACK is not enough.
+	if err := l.HandleInbound(InPacket{Opcode: proto.PControlSoftResetV1, KeyID: 1, SessionID: peerSID}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Write returned (err %v) before the SOFT_RESET was acknowledged", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if err := l.HandleInbound(InPacket{Opcode: proto.PAckV1, KeyID: 1, SessionID: peerSID, Ack: proto.AckPayload{Acks: []uint32{0}}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Write still blocked after the ACK")
+	}
+	if out := <-l.Outbound(); out.Opcode != proto.PControlV1 {
+		t.Fatalf("got %v after the ACK, want P_CONTROL_V1", out.Opcode)
+	}
+	// Only the first write waits: the TLS data itself may be in flight.
+	if _, err := l.Write([]byte("more")); err != nil {
+		t.Fatalf("second Write: %v", err)
+	}
+}
+
+// TestWriteUnblockedWhileSoftResetPending verifies that tearing the layer down
+// releases a Write that waits for the SOFT_RESET ACK. That is how a rekey the
+// server never answers ends when its ctx expires.
+func TestWriteUnblockedWhileSoftResetPending(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("handshake aborted")
+	for name, tc := range map[string]struct {
+		abort func(*Layer)
+		want  error
+	}{
+		"Close":     {func(l *Layer) { _ = l.Close() }, ErrClosed},
+		"CloseRead": {func(l *Layer) { l.CloseRead(sentinel) }, sentinel},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := New(Config{LocalSessionID: 1, InitialKeyID: 1})
+			l.SetRemoteSessionID(2)
+			if err := l.SendHardReset(proto.PControlSoftResetV1); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := l.Write([]byte("client hello"))
+				done <- err
+			}()
+			time.Sleep(20 * time.Millisecond)
+			tc.abort(l)
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("Write returned %v, want %v", err, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Write did not return")
+			}
+		})
+	}
+}
+
 func TestSessionIDMismatch(t *testing.T) {
 	t.Parallel()
 	l := New(Config{LocalSessionID: 1})

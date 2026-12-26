@@ -3,7 +3,14 @@
 package session
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
 
 	"github.com/n0madic/go-openvpn/internal/data"
 	"github.com/n0madic/go-openvpn/internal/reliable"
@@ -78,5 +85,127 @@ func TestLayerTableInstallDisplaced(t *testing.T) {
 	}
 	if got := tbl.Get(1); got != nil {
 		t.Fatalf("layer still present after RetireIf(second); got %p", got)
+	}
+}
+
+// exhaust winds a slot's packet-id counter to the point where Seal refuses to
+// go on. The counter is private to package data; sealing 2^31 packets is not an
+// option.
+func exhaust(t *testing.T, s *data.Slot) {
+	t.Helper()
+	f := reflect.ValueOf(s).Elem().FieldByName("sendPID")
+	(*atomic.Uint32)(unsafe.Pointer(f.UnsafeAddr())).Store(data.PacketIDRekeyThreshold)
+	if _, err := s.Seal([]byte{1}); !errors.Is(err, data.ErrPacketIDExhausted) {
+		t.Fatalf("Seal on an exhausted slot: %v", err)
+	}
+}
+
+// TestSlotTableOutboundSwitch verifies how outbound follows a rekey: it stays on
+// the old slot until Activate, and only the newest slot can be activated.
+func TestSlotTableOutboundSwitch(t *testing.T) {
+	t.Parallel()
+	tbl := newSlotTable()
+	s0, s1, s2 := testSlot(t, 0), testSlot(t, 1), testSlot(t, 2)
+	tbl.Install(s0, true)
+
+	tbl.Install(s1, false)
+	if tbl.Active() != s0 || tbl.Newest() != s1 {
+		t.Fatalf("after Install: active kid %d, newest kid %d, want 0 and 1", tbl.Active().KeyID, tbl.NewestKID())
+	}
+	if tbl.Activate(s0) || tbl.Active() != s0 {
+		t.Fatal("Activate(old) changed something")
+	}
+	if !tbl.Activate(s1) || tbl.Active() != s1 {
+		t.Fatal("Activate(newest) did not switch outbound")
+	}
+	if tbl.Activate(s1) {
+		t.Fatal("second Activate reported a switch")
+	}
+
+	// Late timers of earlier rekeys must not interfere.
+	tbl.Install(s2, false)
+	if tbl.Activate(s1) || tbl.Activate(testSlot(t, 2)) || tbl.Active() != s1 {
+		t.Fatal("Activate accepted a slot that is not the newest one")
+	}
+}
+
+// TestSlotTableExhaustedSlotSwitches verifies that outbound does not wait for
+// anything when the old slot runs out of packet-ids during the hold.
+func TestSlotTableExhaustedSlotSwitches(t *testing.T) {
+	t.Parallel()
+	tbl := newSlotTable()
+	old, next := testSlot(t, 0), testSlot(t, 1)
+	tbl.Install(old, true)
+	exhaust(t, old)
+	if tbl.Active() != old {
+		t.Fatal("no newer slot, yet Active left the exhausted one")
+	}
+	tbl.Install(next, false)
+	if tbl.Active() != next {
+		t.Fatal("Active kept an exhausted slot although there is a newer one")
+	}
+}
+
+// TestExhaustedSlotUsesFinishedRekey verifies that a write which hits the
+// packet-id limit during the hold takes the key that is already there instead
+// of starting another rekey.
+func TestExhaustedSlotUsesFinishedRekey(t *testing.T) {
+	t.Parallel()
+	s := &Session{ctx: t.Context(), log: slog.New(slog.DiscardHandler), slots: newSlotTable(), layers: newLayerTable()}
+	s.rekeyMgr = newRekeyManager(s, 0)
+	s.closed.Store(true) // any attempt to rekey fails with ErrClosed
+	old, next := testSlot(t, 0), testSlot(t, 1)
+	s.slots.Install(old, true)
+	s.slots.Install(next, false)
+	exhaust(t, old)
+	got, err := s.rekeyForExhaustedSlot(old)
+	if err != nil || got != next {
+		t.Fatalf("got slot %p, err %v, want %p", got, err, next)
+	}
+}
+
+func TestOutboundHold(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ reneg, window, want time.Duration }{
+		{0, time.Minute, time.Minute},
+		{time.Hour, time.Minute, time.Minute},
+		{time.Hour, time.Hour, maxOutboundHold},
+		{30 * time.Second, time.Minute, 15 * time.Second},
+		{0, time.Second, time.Second},
+	} {
+		if got := outboundHold(tc.reneg, tc.window); got != tc.want {
+			t.Errorf("outboundHold(%s, %s) = %s, want %s", tc.reneg, tc.window, got, tc.want)
+		}
+	}
+}
+
+// TestFinishTransition verifies that the old slot is never dropped while it is
+// still the outbound one, even with the shortest transition window.
+func TestFinishTransition(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &Session{ctx: ctx, log: slog.New(slog.DiscardHandler), slots: newSlotTable()}
+	old, next := testSlot(t, 0), testSlot(t, 1)
+	s.slots.Install(old, true)
+	s.slots.Install(next, false)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		newRekeyManager(s, 50*time.Millisecond).finishTransition(old, next)
+	}()
+	for finished := false; !finished; {
+		select {
+		case <-done:
+			finished = true
+		default:
+		}
+		if s.slots.Active() == nil {
+			t.Fatal("no outbound slot during the transition")
+		}
+	}
+	if s.slots.Active() != next || s.slots.Get(0) != nil {
+		t.Fatal("transition did not end on the new slot alone")
 	}
 }

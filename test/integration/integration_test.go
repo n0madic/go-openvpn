@@ -21,6 +21,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,25 +321,28 @@ func waitForServerLog(t *testing.T, marker string, since time.Time, timeout time
 	return false
 }
 
-// TestRealRekey verifies that an explicit Client.Rekey() against a real
-// server completes the soft-reset flow and data continues to flow.
-//
-// It keeps pinging after the rekey because the first packets may be lost: we
-// switch outbound to the new key at once, but the server installs it only after
-// our last control-channel ACK and until then drops data on it with
-// "Key [1] not initialized (yet)".
-// TODO: keep sending on the old key for a while after a rekey, as OpenVPN does
-// (ssl.c, tls_select_encryption_key), so that nothing is lost.
-//
-// OpenVPN 2.7.10+ refuses a rekey this soon after the handshake (see
-// Client.Rekey), so against such a server the test times out in Rekey.
+// TestRealRekey verifies that an explicit Client.Rekey() against a real server
+// completes the soft-reset flow without losing a single packet: a dense ping
+// stream runs across the rekey and the switch to the new key. The server drops
+// data on the new key until it has our last handshake ACK ("Key [1] not
+// initialized (yet)"), so we must not use it before the server does.
 func TestRealRekey(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
+	rec := &dataKeyRecorder{}
 	cli, err := openvpn.Dial(ctx, &openvpn.Config{
 		Network:    "udp",
 		RemoteAddr: serverAddr,
+		DialTransport: func(ctx context.Context, network, addr string) (openvpn.Transport, error) {
+			var d net.Dialer
+			c, err := d.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			rec.Transport = openvpn.NewDatagramTransport(c)
+			return rec, nil
+		},
 		TLSConfig:  loadTLSConfig(t),
 		TLSCryptV1: loadTLSCrypt(t),
 	})
@@ -346,67 +351,133 @@ func TestRealRekey(t *testing.T) {
 	}
 	defer func() { _ = cli.Close() }()
 
-	pr := cli.PushedOptions()
-	conn := cli.Tunnel()
-
-	// Pre-rekey: ping must work on the very first try.
-	if !roundTripPing(t, conn, pr, 1, 5*time.Second) {
-		t.Fatal("pre-rekey ping failed")
-	}
-
-	if err := cli.Rekey(ctx); err != nil {
-		t.Fatalf("Rekey: %v", err)
-	}
-
-	// Post-rekey: a single long-running reader collects any incoming IP
-	// packet (it doesn't matter which seq we get back — we just need one
-	// valid echo reply to prove the data channel works on the new key-id).
-	// We send one ping every second; the reader runs until we see ANY
-	// valid ICMP echo reply, or 15s elapse.
-	type rd struct {
-		n   int
-		err error
-	}
-	buf := make([]byte, 1500)
-	rch := make(chan rd, 1)
-	go func() {
-		n, err := conn.Read(buf)
-		rch <- rd{n, err}
-	}()
-
-	// Trickle pings while the reader waits.
-	sender := time.NewTicker(1 * time.Second)
-	defer sender.Stop()
-	deadline := time.NewTimer(15 * time.Second)
-	defer deadline.Stop()
-	seq := uint16(2)
-	// Send an immediate first ping.
-	if _, err := conn.Write(buildICMPEcho(pr.LocalIP.As4(), pr.Gateway.As4(), 0xBEEF, seq, []byte("post-rekey-1"))); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	seq++
-
-	for {
-		select {
-		case res := <-rch:
-			if res.err != nil {
-				t.Fatalf("read: %v", res.err)
+	pings := startPings(t, cli.Tunnel(), cli.PushedOptions())
+	for kid := 1; kid <= 3; kid++ {
+		time.Sleep(500 * time.Millisecond)
+		if err := cli.Rekey(ctx); err != nil {
+			t.Fatalf("rekey %d: %v", kid, err)
+		}
+		// The server starts using the new key at once here, because the old one
+		// is younger than its hand-window (ssl.c, tls_select_encryption_key).
+		for deadline := time.Now().Add(5 * time.Second); rec.sent[kid].Load() == 0; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("rekey %d: data never moved to the new key", kid)
 			}
-			if res.n > 0 && buf[0]>>4 == 4 && buf[9] == 1 && buf[20] == 0 {
-				t.Logf("post-rekey ICMP echo reply received: %d bytes", res.n)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	pings.checkNoLoss()
+	if n := rec.early.Load(); n > 0 {
+		t.Errorf("%d data packets sent on a key the server had not used yet", n)
+	}
+}
+
+// dataKeyRecorder counts the data packets a client exchanges per key-id. early
+// counts those it sent after a rekey on a key the server had not used yet.
+type dataKeyRecorder struct {
+	openvpn.Transport
+	sent, received [8]atomic.Int32
+	early          atomic.Int32
+}
+
+// dataKeyID returns the key-id of a P_DATA_V2 packet.
+func dataKeyID(p []byte) (kid byte, ok bool) {
+	const pDataV2 = 9
+	return p[0] & 7, p[0]>>3 == pDataV2
+}
+
+func (r *dataKeyRecorder) ReadPacket(ctx context.Context) ([]byte, error) {
+	p, err := r.Transport.ReadPacket(ctx)
+	if err == nil && len(p) > 0 {
+		if kid, ok := dataKeyID(p); ok {
+			r.received[kid].Add(1)
+		}
+	}
+	return p, err
+}
+
+func (r *dataKeyRecorder) WritePacket(ctx context.Context, p []byte) error {
+	if kid, ok := dataKeyID(p); ok {
+		r.sent[kid].Add(1)
+		if kid != 0 && r.received[kid].Load() == 0 {
+			r.early.Add(1)
+		}
+	}
+	return r.Transport.WritePacket(ctx, p)
+}
+
+// pingStream pings the gateway every 10ms and keeps track of the replies.
+type pingStream struct {
+	t    *testing.T
+	stop chan struct{}
+	done chan struct{}
+	sent uint16
+
+	mu  sync.Mutex
+	got map[uint16]bool
+}
+
+func startPings(t *testing.T, conn net.Conn, pr openvpn.PushReply) *pingStream {
+	t.Helper()
+	s := &pingStream{t: t, stop: make(chan struct{}), done: make(chan struct{}), got: make(map[uint16]bool)}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, err := conn.Read(buf)
+			if err != nil {
 				return
 			}
-			t.Fatalf("got non-ICMP-echo reply: first=%02x proto=%d type=%d",
-				buf[0], buf[9], buf[20])
-		case <-sender.C:
-			pkt := buildICMPEcho(pr.LocalIP.As4(), pr.Gateway.As4(), 0xBEEF, seq, []byte("post-rekey"))
-			seq++
-			if _, err := conn.Write(pkt); err != nil {
-				t.Fatalf("write: %v", err)
+			if n >= 28 && buf[0]>>4 == 4 && buf[9] == 1 && buf[20] == 0 {
+				s.mu.Lock()
+				s.got[binary.BigEndian.Uint16(buf[26:28])] = true
+				s.mu.Unlock()
 			}
-		case <-deadline.C:
-			t.Fatal("post-rekey ping never returned within 15s")
 		}
+	}()
+	go func() {
+		defer close(s.done)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stop:
+				return
+			case <-ticker.C:
+			}
+			if _, err := conn.Write(buildICMPEcho(pr.LocalIP.As4(), pr.Gateway.As4(), 0xBEEF, s.sent, []byte("ping-stream"))); err != nil {
+				t.Errorf("tunnel died after %d pings: %v", s.sent, err)
+				return
+			}
+			s.sent++
+		}
+	}()
+	return s
+}
+
+// checkNoLoss stops the stream and fails the test unless every ping was
+// answered.
+func (s *pingStream) checkNoLoss() {
+	s.t.Helper()
+	close(s.stop)
+	<-s.done
+	var missing []uint16
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		missing = missing[:0]
+		s.mu.Lock()
+		for seq := range s.sent {
+			if !s.got[seq] {
+				missing = append(missing, seq)
+			}
+		}
+		s.mu.Unlock()
+		if len(missing) == 0 {
+			break
+		}
+	}
+	if len(missing) > 0 {
+		s.t.Errorf("%d of %d pings lost: %v", len(missing), s.sent, missing)
+	} else {
+		s.t.Logf("all %d pings answered", s.sent)
 	}
 }
 

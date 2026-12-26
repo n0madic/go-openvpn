@@ -965,7 +965,7 @@ func TestRekeyMultipleCycles(t *testing.T) {
 
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, t)
+		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, serverKeyHold, t)
 	}()
 
 	sess, err := session.DialWithTransport(ctx, session.Config{
@@ -1007,8 +1007,8 @@ func TestRekeyMultipleCycles(t *testing.T) {
 }
 
 // TestRekeySoftReset verifies that an established session goes
-// through one full soft-reset rekey cycle. After the rekey, data continues
-// to flow encrypted under the new key-id with no packet loss.
+// through one full soft-reset rekey cycle and data continues to flow right
+// after it. For the key it flows on, see TestRekeyLosesNoPackets.
 func TestRekeySoftReset(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -1025,7 +1025,7 @@ func TestRekeySoftReset(t *testing.T) {
 
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, t)
+		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, serverKeyHold, t)
 	}()
 
 	sess, err := session.DialWithTransport(ctx, session.Config{
@@ -1055,7 +1055,7 @@ func TestRekeySoftReset(t *testing.T) {
 		t.Fatalf("Rekey: %v", err)
 	}
 
-	// Post-rekey echo: must succeed on the new (key-id 1) slot.
+	// Post-rekey echo: the very first packet must get through.
 	echoCheck(t, sess, []byte("after-rekey-1"))
 	echoCheck(t, sess, []byte("after-rekey-2"))
 
@@ -1123,7 +1123,7 @@ func TestRekeyRestartsRenegTimer(t *testing.T) {
 	cTr, sTr := transport.MemoryPair()
 	cert, pool := genSelfSignedCert(t)
 	const cipher = "AES-256-GCM"
-	go func() { _ = runRekeyAwareServer(ctx, sTr, serverWrap, cert, 11, cipher, t) }()
+	go func() { _ = runRekeyAwareServer(ctx, sTr, serverWrap, cert, 11, cipher, serverKeyHold, t) }()
 
 	const reneg = 4 * time.Second
 	rec := &staleControlRecorder{PacketConn: cTr}
@@ -1174,7 +1174,7 @@ func TestRekeySilencesOldControlChannel(t *testing.T) {
 	cTr, sTr := transport.MemoryPair()
 	cert, pool := genSelfSignedCert(t)
 	const cipher = "AES-256-GCM"
-	go func() { _ = runRekeyAwareServer(ctx, sTr, serverWrap, cert, 11, cipher, t) }()
+	go func() { _ = runRekeyAwareServer(ctx, sTr, serverWrap, cert, 11, cipher, serverKeyHold, t) }()
 
 	rec := &staleControlRecorder{PacketConn: cTr}
 	sess, err := session.DialWithTransport(ctx, session.Config{
@@ -1205,6 +1205,260 @@ func TestRekeySilencesOldControlChannel(t *testing.T) {
 	}
 }
 
+// rekeyRecorder watches the wire of a client during rekeys and notes what the
+// client may not do: send data on a key before the server is known to have it,
+// or start TLS on a new key-id before the server has answered the SOFT_RESET.
+type rekeyRecorder struct {
+	transport.PacketConn
+	// dropSoftResets is how many SOFT_RESETs to lose, as if the server ignored
+	// them.
+	dropSoftResets int
+
+	mu          sync.Mutex
+	dataIn      map[uint8]bool      // key-ids the server has sent data on
+	dataOut     map[uint8]time.Time // first data packet sent per key-id
+	controlIn   map[uint8]bool      // key-ids the server has sent control packets on
+	dataEarly   int                 // data packets sent on a key-id not in dataIn
+	tlsTooEarly int                 // P_CONTROL_V1 sent on a key-id not in controlIn
+}
+
+func newRekeyRecorder(c transport.PacketConn) *rekeyRecorder {
+	return &rekeyRecorder{
+		PacketConn: c,
+		dataIn:     map[uint8]bool{0: true},
+		dataOut:    make(map[uint8]time.Time),
+		controlIn:  map[uint8]bool{0: true},
+	}
+}
+
+func (r *rekeyRecorder) ReadPacket(ctx context.Context) ([]byte, error) {
+	p, err := r.PacketConn.ReadPacket(ctx)
+	if err == nil && len(p) > 0 {
+		opcode, kid := proto.UnpackOpcodeKID(p[0])
+		r.mu.Lock()
+		if opcode.IsData() {
+			r.dataIn[kid] = true
+		} else {
+			r.controlIn[kid] = true
+		}
+		r.mu.Unlock()
+	}
+	return p, err
+}
+
+func (r *rekeyRecorder) WritePacket(ctx context.Context, p []byte) error {
+	opcode, kid := proto.UnpackOpcodeKID(p[0])
+	r.mu.Lock()
+	drop := false
+	switch {
+	case opcode.IsData():
+		if _, ok := r.dataOut[kid]; !ok {
+			r.dataOut[kid] = time.Now()
+		}
+		if !r.dataIn[kid] {
+			r.dataEarly++
+		}
+	case opcode == proto.PControlSoftResetV1 && r.dropSoftResets > 0:
+		r.dropSoftResets--
+		drop = true
+	case opcode == proto.PControlV1 && !r.controlIn[kid]:
+		r.tlsTooEarly++
+	}
+	r.mu.Unlock()
+	if drop {
+		return nil
+	}
+	return r.PacketConn.WritePacket(ctx, p)
+}
+
+// waitDataOut waits for the first data packet sent on kid.
+func (r *rekeyRecorder) waitDataOut(t *testing.T, kid uint8, timeout time.Duration) time.Time {
+	t.Helper()
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		r.mu.Lock()
+		at, ok := r.dataOut[kid]
+		r.mu.Unlock()
+		if ok {
+			return at
+		}
+	}
+	t.Fatalf("no data sent on key-id %d within %s", kid, timeout)
+	return time.Time{}
+}
+
+// dialRekeyRecorded opens a session to a fresh runRekeyAwareServer through a
+// rekeyRecorder.
+func dialRekeyRecorded(ctx context.Context, t *testing.T, keyHold, reneg time.Duration) (*session.Session, *rekeyRecorder) {
+	t.Helper()
+	var staticKey [tlscrypt.StaticKeyLen]byte
+	_, _ = rand.Read(staticKey[:])
+	serverWrap, err := tlscrypt.New(staticKey, tlscrypt.DirectionNormal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cTr, sTr := transport.MemoryPair()
+	cert, pool := genSelfSignedCert(t)
+	const cipher = "AES-256-GCM"
+	go func() { _ = runRekeyAwareServer(ctx, sTr, serverWrap, cert, 11, cipher, keyHold, t) }()
+
+	rec := newRekeyRecorder(cTr)
+	sess, err := session.DialWithTransport(ctx, session.Config{
+		Network:    "memory",
+		RemoteAddr: "memB",
+		TLSConfig:  &tls.Config{ServerName: "localhost", RootCAs: pool, MinVersion: tls.VersionTLS13},
+		TLSCryptV1: staticKey[:],
+		Ciphers:    []string{cipher},
+		Reneg:      reneg,
+	}, rec)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	return sess, rec
+}
+
+// echoStream sends a numbered packet every millisecond and reports the ones
+// the server did not echo.
+type echoStream struct {
+	stop chan struct{}
+	done chan struct{}
+	sent int
+
+	mu  sync.Mutex
+	got map[string]bool
+}
+
+func startEchoStream(t *testing.T, sess *session.Session) *echoStream {
+	t.Helper()
+	e := &echoStream{stop: make(chan struct{}), done: make(chan struct{}), got: make(map[string]bool)}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, err := sess.Read(buf)
+			if err != nil {
+				return
+			}
+			e.mu.Lock()
+			e.got[string(buf[:n])] = true
+			e.mu.Unlock()
+		}
+	}()
+	go func() {
+		defer close(e.done)
+		for {
+			select {
+			case <-e.stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if _, err := sess.Write([]byte(itoa(uint32(e.sent)))); err != nil {
+				t.Errorf("Write %d: %v", e.sent, err)
+				return
+			}
+			e.sent++
+		}
+	}()
+	return e
+}
+
+// lost stops the stream, waits for the last echoes and returns the missing ones.
+func (e *echoStream) lost() []string {
+	close(e.stop)
+	<-e.done
+	var missing []string
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		missing = missing[:0]
+		e.mu.Lock()
+		for i := range e.sent {
+			if s := itoa(uint32(i)); !e.got[s] {
+				missing = append(missing, s)
+			}
+		}
+		e.mu.Unlock()
+		if len(missing) == 0 {
+			break
+		}
+	}
+	return missing
+}
+
+// TestRekeyLosesNoPackets verifies that a steady packet stream survives rekeys
+// without a gap: the client keeps sending on the old key until the server has
+// shown that it has the new one, then follows it.
+func TestRekeyLosesNoPackets(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	sess, rec := dialRekeyRecorded(ctx, t, 300*time.Millisecond, 0)
+
+	stream := startEchoStream(t, sess)
+	for kid := uint8(1); kid <= 3; kid++ {
+		if err := sess.Rekey(ctx); err != nil {
+			t.Fatalf("rekey %d: %v", kid, err)
+		}
+		// Long before the switch by timer, which would take a minute.
+		rec.waitDataOut(t, kid, 10*time.Second)
+	}
+	if lost := stream.lost(); len(lost) > 0 {
+		t.Errorf("%d of %d packets lost: %v", len(lost), stream.sent, lost)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.dataEarly > 0 {
+		t.Errorf("%d data packets sent on a key the server had not used yet", rec.dataEarly)
+	}
+}
+
+// TestRekeySwitchesKeyByTimer verifies that the client leaves the old key on
+// its own, Reneg/2 after the rekey, when the server never sends anything on the
+// new one.
+func TestRekeySwitchesKeyByTimer(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	const reneg = 4 * time.Second
+	sess, rec := dialRekeyRecorded(ctx, t, time.Hour, reneg)
+
+	stream := startEchoStream(t, sess)
+	if err := sess.Rekey(ctx); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+	rekeyed := time.Now()
+	held := rec.waitDataOut(t, 1, reneg).Sub(rekeyed)
+	if want := reneg/2 - 100*time.Millisecond; held < want {
+		t.Errorf("old key left after %s, want at least %s", held, want)
+	}
+	time.Sleep(50 * time.Millisecond) // some traffic on the new key
+	if lost := stream.lost(); len(lost) > 0 {
+		t.Errorf("%d of %d packets lost: %v", len(lost), stream.sent, lost)
+	}
+}
+
+// TestRekeyWaitsForSoftResetAck verifies that the TLS handshake of a rekey
+// starts only after the server has acknowledged the SOFT_RESET. A server that
+// ignores the SOFT_RESET (OpenVPN 2.7.10+ does so shortly after a key exchange)
+// is still on the old key-id, and any other control packet on the new one is a
+// "key IDs out of sync" error there, which drops the client over TCP.
+func TestRekeyWaitsForSoftResetAck(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, 0)
+
+	rec.mu.Lock()
+	rec.dropSoftResets = 1
+	rec.mu.Unlock()
+	if err := sess.Rekey(ctx); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+	rec.mu.Lock()
+	if rec.tlsTooEarly > 0 {
+		t.Errorf("%d TLS packets sent before the server answered the SOFT_RESET", rec.tlsTooEarly)
+	}
+	rec.mu.Unlock()
+	echoCheck(t, sess, []byte("after-rekey"))
+}
+
 func echoCheck(t *testing.T, sess *session.Session, payload []byte) {
 	t.Helper()
 	if _, err := sess.Write(payload); err != nil {
@@ -1226,8 +1480,13 @@ func echoCheck(t *testing.T, sess *session.Session, payload []byte) {
 	}
 }
 
+// serverKeyHold is how long the simulated server keeps sending on the old key
+// after a rekey, for tests that don't care about the exact moment.
+const serverKeyHold = 100 * time.Millisecond
+
 // runRekeyAwareServer is a server simulator that maintains its own per-key-id
-// slot/layer tables and handles soft-reset rekey from the client.
+// slot/layer tables and handles soft-reset rekey from the client. keyHold is
+// how long it keeps sending on the old key after a rekey.
 func runRekeyAwareServer(
 	ctx context.Context,
 	tr transport.PacketConn,
@@ -1235,18 +1494,23 @@ func runRekeyAwareServer(
 	cert tls.Certificate,
 	peerID uint32,
 	cipher string,
+	keyHold time.Duration,
 	t *testing.T,
 ) error {
 	t.Helper()
 
 	type serverState struct {
-		mu     sync.Mutex
-		layers map[uint8]*reliable.Layer
-		slots  map[uint8]*data.Slot
+		mu          sync.Mutex
+		layers      map[uint8]*reliable.Layer
+		slots       map[uint8]*data.Slot
+		active      uint8 // key-id used for sending
+		newest      uint8 // key-id of the last finished key exchange
+		negotiating bool  // a key exchange is under way
 	}
 	state := &serverState{
-		layers: make(map[uint8]*reliable.Layer),
-		slots:  make(map[uint8]*data.Slot),
+		layers:      make(map[uint8]*reliable.Layer),
+		slots:       make(map[uint8]*data.Slot),
+		negotiating: true,
 	}
 
 	pumpCtx, pumpCancel := context.WithCancel(ctx)
@@ -1256,6 +1520,11 @@ func runRekeyAwareServer(
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		return state.slots[kid]
+	}
+	activeSlot := func() *data.Slot {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.slots[state.active]
 	}
 	getLayer := func(kid uint8) *reliable.Layer {
 		state.mu.Lock()
@@ -1267,10 +1536,43 @@ func runRekeyAwareServer(
 		defer state.mu.Unlock()
 		state.layers[kid] = l
 	}
-	installSlot := func(s *data.Slot) {
+	// installSlot takes the key of a rekey into use the way OpenVPN does (ssl.c):
+	// data on it is accepted only once the client has ACKed the whole handshake
+	// (S_SENT_KEY && reliable_empty), and the server itself keeps sending on the
+	// old key for keyHold more (tls_select_encryption_key).
+	installSlot := func(layer *reliable.Layer, s *data.Slot) {
+		for layer.QueueLen() > 0 && pumpCtx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		state.slots[s.KeyID] = s
+		state.newest = s.KeyID
+		state.negotiating = false
+		time.AfterFunc(keyHold, func() {
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if state.slots[s.KeyID] == s {
+				state.active = s.KeyID
+			}
+		})
+	}
+	// softReset frees every key but the newest (key_state_soft_reset). It
+	// refuses while the previous exchange is unfinished.
+	softReset := func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.negotiating {
+			return false
+		}
+		state.negotiating = true
+		for kid := range state.slots {
+			if kid != state.newest {
+				delete(state.slots, kid)
+			}
+		}
+		state.active = state.newest
+		return true
 	}
 
 	startWriter := func(layer *reliable.Layer) {
@@ -1331,8 +1633,6 @@ func runRekeyAwareServer(
 		if _, err := control.ReadKeyMethod2(tlsConn, false, false); err != nil {
 			return err
 		}
-		// Install the slot before our next message lets the client switch to the
-		// new key: the reader drops data that has no slot yet.
 		cs := tlsConn.ConnectionState()
 		mat, err := cs.ExportKeyingMaterial(control.ExportLabel, nil, control.DataKeyMaterialLen)
 		if err != nil {
@@ -1354,7 +1654,13 @@ func runRekeyAwareServer(
 		if err != nil {
 			return err
 		}
-		installSlot(slot)
+		if initial {
+			// Before PUSH_REPLY: the client may send data as soon as it gets it.
+			state.mu.Lock()
+			state.slots[kid] = slot
+			state.negotiating = false
+			state.mu.Unlock()
+		}
 		serverKM := proto.KeyMethod2{
 			IsServer: true,
 			Options:  "V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto UDPv4,cipher " + cipher + ",auth SHA256,keysize 256,key-method 2,tls-server",
@@ -1379,6 +1685,9 @@ func runRekeyAwareServer(
 			if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
 				return err
 			}
+		}
+		if !initial {
+			installSlot(layer, slot)
 		}
 		return nil
 	}
@@ -1413,17 +1722,20 @@ func runRekeyAwareServer(
 				if err != nil {
 					continue
 				}
-				// Echo on the key the packet came in on: the client has it.
-				echo, err := slot.Seal(plain)
+				echo, err := activeSlot().Seal(plain)
 				if err != nil {
 					return
 				}
 				_ = tr.WritePacket(pumpCtx, echo)
 				continue
 			}
-			// Control packet — route to layer; create one on a new kid.
+			// Control packet — route to layer; a SOFT_RESET creates one on a
+			// new kid, anything else there is "key IDs out of sync".
 			layer := getLayer(kid)
 			if layer == nil {
+				if opcode != proto.PControlSoftResetV1 || !softReset() {
+					continue
+				}
 				newLayer := reliable.New(reliable.Config{
 					LocalSessionID: 0x5E5E5E5E5E5E5E5E,
 					InitialKeyID:   kid,

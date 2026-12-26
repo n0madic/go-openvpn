@@ -34,7 +34,7 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, `go build` and
 with that module's own `go` directive version), plus the Docker integration
 suite as a separate job. A new `go.mod` needs a matrix entry there.
 
-### Real-server integration suite (Docker, OpenVPN 2.6.x via `alpine:3.23`)
+### Real-server integration suite (Docker, OpenVPN 2.6.x via `alpine:3.23`, one server on 2.7.x)
 
 ```bash
 cd test/integration
@@ -47,16 +47,17 @@ make clean                 # also wipe ./pki
 ```
 
 `make test` runs two invocations sequentially:
-1. `test/integration/` (core library; runs against four servers — tls-crypt
+1. `test/integration/` (core library; runs against five servers — tls-crypt
    on UDP/1194, tls-auth with server key-direction 0 on 1196, tls-auth with
    server key-direction 1 on 1197 so a client `key-direction 0` is covered,
-   and tls-crypt on TCP/1198 with `reneg-sec 5` for server-initiated rekey —
-   OpenVPN's soft TLS errors are fatal on TCP but only logged on UDP)
+   tls-crypt on TCP/1198 with `reneg-sec 5` for server-initiated rekey —
+   OpenVPN's soft TLS errors are fatal on TCP but only logged on UDP — and
+   OpenVPN 2.7.x on TCP/1199, which refuses early client rekeys)
 2. `cmd/openvpn2socks/` (SOCKS5 daemon, 5 e2e tests) — also the end-to-end
    coverage of the pkg/netstack adapter over go-tun2net (the userspace TCP/IP
    stack itself is tested upstream in go-tun2net).
 
-To try OpenVPN 2.7.x: change `FROM alpine:3.23` → `FROM alpine:3.25` in
+To run everything on OpenVPN 2.7.x: set `ALPINE_VERSION=3.25` in
 `test/integration/Dockerfile`. Since 2.7.10 `TestRealRekey` is expected to fail
 there: the server refuses a rekey that soon after the handshake.
 
@@ -248,7 +249,12 @@ internal/session         Orchestrator. Goroutines per active session
 5. **Client must wait for `HARD_RESET_SERVER` before sending `P_CONTROL_V1`**
    (the TLS Hello). `reliable.Layer.Write` blocks on `remoteCond` until
    the peer's hard-reset arrives — strict servers (ProtonVPN) drop the
-   TLS Hello otherwise. **Do not** remove this gating.
+   TLS Hello otherwise. **Do not** remove this gating. On a rekey the peer's
+   session-id is known upfront, so there `Write` waits for the ACK of our
+   `SOFT_RESET` instead (upstream: `S_PRE_START && reliable_empty`). OpenVPN
+   2.7.10+ ignores a `SOFT_RESET` for `min(hand-window, reneg-sec/2)` (60s by
+   default) after the previous key exchange; a TLS Hello on the new key-id is
+   then "key IDs out of sync", which drops the client on TCP.
 5b. **After a rekey nothing may be sent on the old key-id's control channel.**
    A soft reset moves the server's primary key at once, and it answers any
    later control packet on the old key-id with "local/remote key IDs out of
@@ -257,9 +263,18 @@ internal/session         Orchestrator. Goroutines per active session
    writes a `close_notify`. So `PerformSoftReset` retires the old
    `reliable.Layer` **before** `installTLSConn` closes the previous conn. The
    transition window applies to the old *data* slot only. Related:
-   `rekeyWatch` restarts the `Reneg` timer on every key switch, including
-   server-initiated ones — OpenVPN 2.7.10+ refuses a client rekey for up to 60s
-   after the previous one, and over TCP that refusal is fatal too.
+   `rekeyWatch` restarts the `Reneg` timer on every key exchange, including
+   server-initiated ones, because of the refusal described in point 5.
+5c. **After a rekey outbound data stays on the old key for a while.** The server
+   installs the new key only after our last handshake ACK (or later, with
+   deferred auth) and drops data on it until then ("Key [N] not initialized
+   (yet)"). `finishTransition` in `rekey.go` lists what ends the hold: the
+   server's first data packet on the new key, a timer of `min(60s, Reneg/2)`,
+   the next rekey, or packet-id exhaustion of the old key. Don't replace this
+   with upstream's `tls_select_encryption_key` rule alone: it picks the new key
+   at once when the old one is younger than the window. So `slotTable` has two
+   roles: `Active()` is only for sealing outbound data; anything about the
+   control channel or the next key-id needs `Newest()`/`NewestKID()`.
 6. **OpenVPN PEM header for tls-crypt static key uses lowercase `key`**:
    `-----BEGIN OpenVPN Static key V1-----`. Both cases are accepted on
    read but emit with lowercase.

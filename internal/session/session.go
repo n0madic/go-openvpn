@@ -90,7 +90,7 @@ type Config struct {
 	// much wall time (mirrors OpenVPN's --reneg-sec; default 0 = disabled).
 	Reneg time.Duration
 	// TransitionWindow controls how long the previous-generation slot
-	// remains valid for inbound packets after a rekey. Default 60s.
+	// remains valid after a rekey. Default 60s.
 	TransitionWindow time.Duration
 	IngressBuffer    int // user-side ingress chan capacity; default 256
 
@@ -683,15 +683,19 @@ func (s *Session) rekeyForExhaustedSlot(old *data.Slot) (*data.Slot, error) {
 	if s.rekeyMgr == nil {
 		return nil, ErrRekeyRequired
 	}
+	// A rekey may have finished just before old ran out.
+	if cur := s.slots.Active(); cur != nil && cur != old {
+		return cur, nil
+	}
 	rkCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
 	err := s.rekeyMgr.PerformSoftReset(rkCtx)
 	if err != nil && !errors.Is(err, ErrRekeyInProgress) {
 		return nil, fmt.Errorf("session: forced rekey: %w", err)
 	}
-	// PerformSoftReset returns once the active slot has been swapped, OR
-	// (ErrRekeyInProgress) immediately if another goroutine is rekeying —
-	// in which case we briefly poll for the swap.
+	// PerformSoftReset returns once the new slot is installed (Active then
+	// leaves the exhausted one), OR (ErrRekeyInProgress) immediately if another
+	// goroutine is rekeying — in which case we briefly poll for the new slot.
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if cur := s.slots.Active(); cur != nil && cur != old {
@@ -874,7 +878,7 @@ func (s *Session) sendExitNotifyBestEffort(timeout time.Duration) {
 	// reliable layer to drain its outbound queue, i.e. the server ACKed our
 	// EXIT. Otherwise the in-flight packet may be cancelled by shutdown() and
 	// never reach the wire.
-	layer := s.layers.Get(s.slots.ActiveKID())
+	layer := s.layers.Get(s.slots.NewestKID())
 	if layer == nil {
 		return
 	}
@@ -1110,6 +1114,9 @@ func (s *Session) handleDataIn(pkt []byte, kid uint8) {
 		s.log.Debug("data open failed", "kid", kid, "err", err)
 		return
 	}
+	// The server accepts data on a key at least as early as it sends on it, so
+	// its first packet on the new key ends the wait after a rekey.
+	s.switchOutbound(slot)
 	// Any decryptable inbound packet (real traffic or PING) proves the peer
 	// is still alive — feed the ping-restart watchdog before deciding what
 	// to do with the payload.
@@ -1256,16 +1263,16 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 	if layer == nil {
 		// Server-initiated rekey: a P_CONTROL_SOFT_RESET_V1 arrives on a
 		// key-id we have not yet created. PerformSoftReset installs the
-		// layer for nextKeyID(active) and sends our own SOFT_RESET; the
+		// layer for nextKeyID(newest) and sends our own SOFT_RESET; the
 		// server then retransmits its SOFT_RESET (reliable layer's
 		// 1s..16s exponential backoff) and the second copy reaches the
 		// now-existing layer through the normal handleControlIn path,
 		// completing the handshake.
 		if opcode == proto.PControlSoftResetV1 && s.rekeyMgr != nil {
-			active := s.slots.ActiveKID()
-			if kid == nextKeyID(active) {
+			newest := s.slots.NewestKID()
+			if kid == nextKeyID(newest) {
 				s.log.Info("server-initiated rekey detected, kicking off our side",
-					"server_kid", kid, "active_kid", active)
+					"server_kid", kid, "current_kid", newest)
 				// Run under s.workers so the rekey is cancelled with the
 				// session's ctx and shutdown()'s final workers.Wait accounts
 				// for it. That wait happens AFTER the retire-all-layers loop,
@@ -1291,7 +1298,7 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 				return
 			}
 			s.log.Debug("server SOFT_RESET on unexpected key-id",
-				"server_kid", kid, "active_kid", active, "expected_kid", nextKeyID(active))
+				"server_kid", kid, "current_kid", newest, "expected_kid", nextKeyID(newest))
 			return
 		}
 		if opcode == proto.PControlHardResetServerV2 {
@@ -1399,7 +1406,7 @@ func (s *Session) tickLoop(layer *reliable.Layer) {
 				// Layer-fatal — typically max retransmits. Close the
 				// session unless it's the previous (about-to-retire)
 				// layer, in which case it's harmless.
-				if l := s.slots.Active(); l != nil && layer == s.layers.Get(l.KeyID) {
+				if l := s.slots.Newest(); l != nil && layer == s.layers.Get(l.KeyID) {
 					s.log.Warn("reliable tick fatal on active layer", "err", err)
 					// Surface as RestartError so Tunnel.Read/Write triggers
 					// AutoReconnect — otherwise the user sees a generic

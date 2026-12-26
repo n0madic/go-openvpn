@@ -66,7 +66,7 @@ jobs:
       - name: go test -race
         run: go test -race -count=1 ./...
 
-  # Real OpenVPN 2.6 servers in Docker (tls-crypt + tls-auth), exercised by the
+  # Real OpenVPN servers in Docker (2.6 and one 2.7), exercised by the
   # core library tests and the openvpn2socks end-to-end tests. See
   # test/integration/README.md.
   integration:
@@ -91,7 +91,7 @@ jobs:
       - name: Generate PKI and start the OpenVPN servers
         run: make up
 
-      # `make test` waits for both servers to log "Initialization Sequence
+      # `make test` waits for all servers to log "Initialization Sequence
       # Completed" before running the two integration suites.
       - name: Run integration tests
         run: make test
