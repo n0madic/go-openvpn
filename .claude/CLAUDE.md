@@ -407,9 +407,13 @@ internal/session         Orchestrator. Goroutines per active session
     the wrappers report only after the HMAC check). Keep `Unwrap` ahead of
     every decision in `handleControlIn`, otherwise a few spoofed UDP datagrams
     can tear the session down or start a rekey.
-    `session.hardResetWatch` polls that counter every 5s and fires
-    `RestartError{Reason:"server hard-reset"}` once the count crosses
-    `hardResetThreshold=3`. Belt-and-braces, `session.wakeDetectorWatch`
+    `session.hardResetWatch` checks every 5s and fires
+    `RestartError{Reason:"server hard-reset"}` when `serverLostSession` holds:
+    `hardResetThreshold=3` of them since the last data packet we decrypted AND
+    none of those for longer than the ping interval + 5s. Don't drop the second
+    half: a tls-auth/tls-crypt v1 key is usually shared by all clients of a
+    server, so anyone can sign a HARD_RESET, while data packets need this
+    session's own keys. Belt-and-braces, `session.wakeDetectorWatch`
     ticks once per second and notices any wall-clock jump greater than
     10s — a normal scheduler delay is well under one tick, so anything
     larger is almost certainly suspend; fires
@@ -425,10 +429,9 @@ internal/session         Orchestrator. Goroutines per active session
     wall-clock gap check at 500ms cadence as a second layer — if the
     session-level watch's ticker glitches across suspend, the
     Client-level one observes the same gap and calls `RequestRestart`.
-    `pingRestartWatch` alone misses this scenario because inbound
-    HARD_RESET packets bump `lastInbound` (handleControlIn updates it
-    before discarding strays) — so without these two extra watchdogs
-    the client sat in a useless zombie state. Don't merge wakeDetector
+    `pingRestartWatch` alone catches this only after the full ping-restart
+    (typically 60s; `lastInbound` moves on decrypted data packets only, so
+    HARD_RESETs don't delay it). Don't merge wakeDetector
     into hardResetWatch: the two fire on independent evidence.
     `statsLogger` surfaces both `delta_stray_handshake` and the new
     `delta_hard_reset_in` so an operator sees the server-side give-up

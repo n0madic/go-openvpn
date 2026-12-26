@@ -237,6 +237,11 @@ type Session struct {
 	// while we ignore it, we force AutoReconnect to bring up a fresh
 	// session that the server actually has state for.
 	statsHardResetIn atomic.Uint64
+	// hardResetRun counts the hard resets since the last decrypted data
+	// packet, whose lastInbound value is kept in hardResetInbound. A run is
+	// stale once lastInbound has moved on. See serverLostSession.
+	hardResetRun     atomic.Uint64
+	hardResetInbound atomic.Int64
 
 	// Outbound write counters. statsOutboundOK and statsOutboundErr are
 	// the headline pair — the ratio (and especially Err growing in
@@ -1241,7 +1246,7 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 			// alone. SID mismatch is benign cross-talk / late rekey
 			// remnants and is left alone.
 			if opcode == proto.PControlHardResetServerV2 && isReplay(err) {
-				s.statsHardResetIn.Add(1)
+				s.countHardReset()
 			}
 			return
 		}
@@ -1294,7 +1299,7 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 			// rekey. Still count it, or hardResetWatch would go blind for the
 			// rest of the session.
 			s.statsStrayHandshake.Add(1)
-			s.statsHardResetIn.Add(1)
+			s.countHardReset()
 			return
 		}
 		s.log.Debug("control packet for unknown key-id", "kid", kid, "opcode", opcode)

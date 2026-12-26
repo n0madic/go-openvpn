@@ -58,18 +58,19 @@ const (
 	dataActivityStuckThresholdFast = 20 * time.Second
 	dataActivityFastWindow         = 2 * time.Minute
 
-	// hardResetCheckPeriod is how often hardResetWatch samples the
-	// statsHardResetIn counter.
+	// hardResetCheckPeriod is how often hardResetWatch checks for a lost
+	// session. Also the slack it allows a server PING on top of the ping
+	// interval.
 	hardResetCheckPeriod = 5 * time.Second
 
 	// hardResetThreshold is the number of inbound
 	// P_CONTROL_HARD_RESET_SERVER_V2 events tolerated before we force
 	// AutoReconnect. The server only sends HARD_RESET when it has lost
 	// state; a single retry is benign (network burble during initial
-	// handshake), but 3+ within a short window means the server has
-	// definitively forgotten our session and we're now in a useless
-	// "we think we're connected, server doesn't" zombie. Typical
-	// after-laptop-sleep aftermath.
+	// handshake), but 3+ with no data from the server in between mean it
+	// has forgotten our session and we're now in a useless "we think we're
+	// connected, server doesn't" zombie. Typical after-laptop-sleep
+	// aftermath. Not sufficient on its own, see serverLostSession.
 	hardResetThreshold = 3
 
 	// wakeDetectGapThreshold is the minimum tick gap (relative to the
@@ -562,35 +563,66 @@ func (s *Session) pingRestartWatch(ctx context.Context) {
 	}
 }
 
+// countHardReset records an authentic P_CONTROL_HARD_RESET_SERVER_V2. Called
+// from readLoop only, like handleDataIn, so lastInbound cannot move under it.
+func (s *Session) countHardReset() {
+	s.statsHardResetIn.Add(1)
+	if last := s.lastInbound.Load(); s.hardResetInbound.Load() != last {
+		// In this order: serverLostSession must never see the old run paired
+		// with the new lastInbound.
+		s.hardResetRun.Store(0)
+		s.hardResetInbound.Store(last)
+	}
+	s.hardResetRun.Add(1)
+}
+
+// serverLostSession reports whether hard resets prove that the server has
+// forgotten us (typical aftermath of a laptop suspend that outran the server's
+// ping-restart). It takes both:
+//
+//   - hardResetThreshold of them since the last data packet we could decrypt;
+//     a single retry during a network burble is not enough;
+//   - no such packet for longer than a live server may stay silent, i.e. its
+//     PING is overdue.
+//
+// Hard resets alone prove nothing, even with a valid tag: a tls-auth or
+// tls-crypt v1 key is usually shared by all clients of a server, so any of them
+// can sign one, and a recorded one can be replayed. Data packets are sealed
+// with the keys of this session, which nobody else has.
+//
+// A server that sends no PINGs at all looks dead while the tunnel is idle, so
+// such a session can still be reset by forged packets.
+func (s *Session) serverLostSession(now time.Time) bool {
+	last := s.lastInbound.Load()
+	if s.hardResetInbound.Load() != last || s.hardResetRun.Load() < hardResetThreshold {
+		return false
+	}
+	return now.Sub(time.Unix(0, last)) > s.pushReply.PingInterval+hardResetCheckPeriod
+}
+
 // hardResetWatch closes the session with a *RestartError when the server
 // keeps sending P_CONTROL_HARD_RESET_SERVER_V2 packets — that's the server
 // telling us "I lost your session, please re-handshake". `handleControlIn`
-// counts these in statsHardResetIn but otherwise drops them; without this
-// watch the client would stay in a useless "we think we're connected,
-// server doesn't" zombie state until the user notices and restarts.
-//
-// Threshold-based rather than instant so a single retry during a network
-// burble doesn't reset the session needlessly. hardResetThreshold (3)
-// within a sampling window is conclusive evidence the server has
-// forgotten us — typical aftermath of a laptop suspend/resume cycle that
-// outran the server's ping-restart.
+// counts these but otherwise drops them; without this watch the client would
+// stay in a useless "we think we're connected, server doesn't" zombie state
+// until ping-restart. See serverLostSession for the evidence it needs.
 func (s *Session) hardResetWatch(ctx context.Context) {
 	ticker := time.NewTicker(hardResetCheckPeriod)
 	defer ticker.Stop()
-	var baseline uint64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			current := s.statsHardResetIn.Load()
-			if current-baseline < hardResetThreshold {
+			now := time.Now()
+			if !s.serverLostSession(now) {
 				continue
 			}
 			s.log.Warn("hard-reset watch fired, server lost our session; forcing reconnect",
-				"hard_reset_in_total", current,
-				"hard_reset_since_baseline", current-baseline,
+				"hard_reset_in_total", s.statsHardResetIn.Load(),
+				"hard_reset_since_inbound", s.hardResetRun.Load(),
 				"threshold", hardResetThreshold,
+				"idle", now.Sub(time.Unix(0, s.lastInbound.Load())),
 			)
 			s.setCloseErr(&RestartError{Reason: "server hard-reset"})
 			go func() { _ = s.Close() }()

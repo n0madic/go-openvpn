@@ -85,9 +85,11 @@ func TestHardResetWatchFiresOnThresholdCrossing(t *testing.T) {
 	s, closed, cleanup := newTestSessionForWatch(t)
 	defer cleanup()
 
-	// Drive the counter past the threshold before starting the watch
-	// so the very first tick fires.
-	s.statsHardResetIn.Store(uint64(hardResetThreshold + 1))
+	// Reach the threshold before starting the watch so the very first tick
+	// fires; lastInbound is unset, so the server counts as long silent.
+	for range hardResetThreshold {
+		s.countHardReset()
+	}
 
 	done := make(chan struct{})
 	go func() {
@@ -107,6 +109,55 @@ func TestHardResetWatchFiresOnThresholdCrossing(t *testing.T) {
 		t.Fatalf("closedErr = %T (%v), want *RestartError", err, err)
 	} else if re.Reason != "server hard-reset" {
 		t.Errorf("Reason = %q, want %q", re.Reason, "server hard-reset")
+	}
+}
+
+// TestServerLostSessionNeedsSilence verifies that hard resets, which others can
+// forge, never outweigh data packets, which they cannot.
+func TestServerLostSessionNeedsSilence(t *testing.T) {
+	t.Parallel()
+	const ping = 10 * time.Second
+	const overdue = ping + hardResetCheckPeriod + time.Second
+
+	// Each step advances the clock, then feeds the session.
+	type step struct {
+		after   time.Duration
+		inbound bool
+		resets  int
+	}
+	tests := []struct {
+		name  string
+		steps []step
+		idle  time.Duration // from the last step to the check
+		want  bool
+	}{
+		{"resets then silence", []step{{0, true, 0}, {time.Second, false, 3}}, overdue, true},
+		{"resets after long silence", []step{{0, true, 0}, {time.Hour, false, 3}}, 0, true},
+		{"resets spread over the silence", []step{{0, true, 1}, {ping, false, 1}, {ping, false, 1}}, 0, true},
+		{"too few resets", []step{{0, true, 2}}, overdue, false},
+		{"silence without resets", []step{{0, true, 0}}, overdue, false},
+		{"ping not overdue yet", []step{{0, true, 3}}, ping, false},
+		{"flood on a live session", []step{{0, true, 100}, {ping, true, 100}, {ping, true, 100}}, ping, false},
+		{"inbound after the resets", []step{{0, true, 3}, {time.Second, true, 0}}, overdue, false},
+		{"run restarts after inbound", []step{{0, true, 2}, {time.Second, true, 2}}, overdue, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Session{pushReply: proto.PushReply{PingInterval: ping}}
+			now := time.Unix(1_000_000, 0)
+			for _, st := range tt.steps {
+				now = now.Add(st.after)
+				if st.inbound {
+					s.lastInbound.Store(now.UnixNano())
+				}
+				for range st.resets {
+					s.countHardReset()
+				}
+			}
+			if got := s.serverLostSession(now.Add(tt.idle)); got != tt.want {
+				t.Fatalf("serverLostSession = %t, want %t", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -243,7 +294,9 @@ func TestHardResetWatchStaysQuietBelowThreshold(t *testing.T) {
 	s, closed, cleanup := newTestSessionForWatch(t)
 	defer cleanup()
 
-	s.statsHardResetIn.Store(uint64(hardResetThreshold - 1))
+	for range hardResetThreshold - 1 {
+		s.countHardReset()
+	}
 
 	go s.hardResetWatch(s.ctx)
 
