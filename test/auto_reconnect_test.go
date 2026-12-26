@@ -380,9 +380,6 @@ func runOneSession(
 		return err
 	}
 	pushReply := "PUSH_REPLY,ifconfig 10.8.0.6 255.255.255.0,topology subnet,peer-id 0,cipher AES-256-GCM,tun-mtu 1500,ping 10,ping-restart 60"
-	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
-		return err
-	}
 
 	// Build server-side data slot.
 	cs := tlsConn.ConnectionState()
@@ -402,9 +399,14 @@ func runOneSession(
 	if err != nil {
 		return err
 	}
+	// Install the slot before PUSH_REPLY: the client may send data as soon as
+	// it gets the reply, and the reader drops data that has no slot yet.
 	slotMu.Lock()
 	activeSlot = slot
 	slotMu.Unlock()
+	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
+		return err
+	}
 
 	if sessionIdx == 1 {
 		// Send RESTART after a brief delay so the client has a chance to

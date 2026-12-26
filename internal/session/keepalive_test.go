@@ -206,9 +206,6 @@ func (ks *keepaliveServer) run(
 	if ks.pingRestart > 0 {
 		pushReply += ",ping-restart " + itoa(uint32(ks.pingRestart))
 	}
-	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
-		return err
-	}
 
 	cs := tlsConn.ConnectionState()
 	mat, err := cs.ExportKeyingMaterial(control.ExportLabel, nil, control.DataKeyMaterialLen)
@@ -231,9 +228,14 @@ func (ks *keepaliveServer) run(
 	if err != nil {
 		return err
 	}
+	// Install the slot before PUSH_REPLY: the client may send data as soon as
+	// it gets the reply, and the reader drops data that has no slot yet.
 	slotMu.Lock()
 	activeSlot = serverSlot
 	slotMu.Unlock()
+	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
+		return err
+	}
 
 	// Inject pump: feed plaintext from ks.inject as sealed data packets.
 	go func() {

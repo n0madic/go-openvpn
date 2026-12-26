@@ -644,9 +644,6 @@ func runServerWithDataEcho(
 	}
 	pushReply := "PUSH_REPLY,ifconfig 10.8.0.6 255.255.255.0,topology subnet,peer-id " + itoa(peerID) +
 		",cipher " + cipher + ",tun-mtu 1500,ping 10,ping-restart 60"
-	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
-		return err
-	}
 
 	// Derive EKM keys and build server-side data slot (mirror of client).
 	cs := tlsConn.ConnectionState()
@@ -671,10 +668,14 @@ func runServerWithDataEcho(
 	if err != nil {
 		return err
 	}
-	// Install the slot — the reader goroutine starts echoing data packets.
+	// Install the slot before PUSH_REPLY: the client may send data as soon as
+	// it gets the reply, and the reader drops data that has no slot yet.
 	slotMu.Lock()
 	activeSlot = serverSlot
 	slotMu.Unlock()
+	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
+		return err
+	}
 
 	// Block until ctx is done; reader/writer/ticker goroutines do all work.
 	<-ctx.Done()
@@ -911,9 +912,6 @@ func continueServerSim(
 	}
 	pushReply := "PUSH_REPLY,ifconfig 10.8.0.6 255.255.255.0,topology subnet,peer-id " + itoa(peerID) +
 		",cipher " + cipher + ",tun-mtu 1500,ping 10,ping-restart 60"
-	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
-		return err
-	}
 
 	cs := tlsConn.ConnectionState()
 	mat, err := cs.ExportKeyingMaterial(control.ExportLabel, nil, control.DataKeyMaterialLen)
@@ -936,9 +934,14 @@ func continueServerSim(
 	if err != nil {
 		return err
 	}
+	// Install the slot before PUSH_REPLY: the client may send data as soon as
+	// it gets the reply, and the reader drops data that has no slot yet.
 	slotMu.Lock()
 	activeSlot = serverSlot
 	slotMu.Unlock()
+	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
+		return err
+	}
 
 	<-ctx.Done()
 	return ctx.Err()
@@ -1240,7 +1243,6 @@ func runRekeyAwareServer(
 		mu     sync.Mutex
 		layers map[uint8]*reliable.Layer
 		slots  map[uint8]*data.Slot
-		active uint8
 	}
 	state := &serverState{
 		layers: make(map[uint8]*reliable.Layer),
@@ -1250,12 +1252,6 @@ func runRekeyAwareServer(
 	pumpCtx, pumpCancel := context.WithCancel(ctx)
 	defer pumpCancel()
 
-	// Active outbound slot accessor.
-	activeSlot := func() *data.Slot {
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		return state.slots[state.active]
-	}
 	getSlot := func(kid uint8) *data.Slot {
 		state.mu.Lock()
 		defer state.mu.Unlock()
@@ -1275,7 +1271,6 @@ func runRekeyAwareServer(
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		state.slots[s.KeyID] = s
-		state.active = s.KeyID
 	}
 
 	startWriter := func(layer *reliable.Layer) {
@@ -1336,6 +1331,30 @@ func runRekeyAwareServer(
 		if _, err := control.ReadKeyMethod2(tlsConn, false, false); err != nil {
 			return err
 		}
+		// Install the slot before our next message lets the client switch to the
+		// new key: the reader drops data that has no slot yet.
+		cs := tlsConn.ConnectionState()
+		mat, err := cs.ExportKeyingMaterial(control.ExportLabel, nil, control.DataKeyMaterialLen)
+		if err != nil {
+			return err
+		}
+		keyLen := 32
+		if cipher == "AES-128-GCM" {
+			keyLen = 16
+		}
+		slot, err := data.NewSlot(data.SlotConfig{
+			KeyID:   kid,
+			PeerID:  peerID,
+			Cipher:  cipher,
+			SendKey: mat[128 : 128+keyLen],
+			SendIV:  [data.ImplicitIVLen]byte(mat[192 : 192+data.ImplicitIVLen]),
+			RecvKey: mat[0:keyLen],
+			RecvIV:  [data.ImplicitIVLen]byte(mat[64 : 64+data.ImplicitIVLen]),
+		})
+		if err != nil {
+			return err
+		}
+		installSlot(slot)
 		serverKM := proto.KeyMethod2{
 			IsServer: true,
 			Options:  "V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto UDPv4,cipher " + cipher + ",auth SHA256,keysize 256,key-method 2,tls-server",
@@ -1361,28 +1380,6 @@ func runRekeyAwareServer(
 				return err
 			}
 		}
-		cs := tlsConn.ConnectionState()
-		mat, err := cs.ExportKeyingMaterial(control.ExportLabel, nil, control.DataKeyMaterialLen)
-		if err != nil {
-			return err
-		}
-		keyLen := 32
-		if cipher == "AES-128-GCM" {
-			keyLen = 16
-		}
-		slot, err := data.NewSlot(data.SlotConfig{
-			KeyID:   kid,
-			PeerID:  peerID,
-			Cipher:  cipher,
-			SendKey: mat[128 : 128+keyLen],
-			SendIV:  [data.ImplicitIVLen]byte(mat[192 : 192+data.ImplicitIVLen]),
-			RecvKey: mat[0:keyLen],
-			RecvIV:  [data.ImplicitIVLen]byte(mat[64 : 64+data.ImplicitIVLen]),
-		})
-		if err != nil {
-			return err
-		}
-		installSlot(slot)
 		return nil
 	}
 
@@ -1416,7 +1413,8 @@ func runRekeyAwareServer(
 				if err != nil {
 					continue
 				}
-				echo, err := activeSlot().Seal(plain)
+				// Echo on the key the packet came in on: the client has it.
+				echo, err := slot.Seal(plain)
 				if err != nil {
 					return
 				}
