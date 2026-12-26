@@ -488,11 +488,13 @@ type reconnectHook struct {
 // using the tunnel IP (gVisor NIC address, SOCKS5 listener bind, etc.) must
 // re-sync or its packets will be silently dropped by the server.
 //
-// fn runs synchronously inside the reconnect path; keep it short. Multiple
-// hooks are invoked in registration order. Hooks registered after the
-// session is closed will never fire. fn is invoked after reconnectMu is
-// released, so it may safely call back into the Client (including Close or
-// Tunnel Read/Write) without deadlocking.
+// fn runs on a goroutine of its own, never on the one whose Tunnel Read/Write
+// drove the reconnect, so it may take locks held around Tunnel I/O and may
+// call back into the Client (including Close or Tunnel Read/Write) without
+// deadlocking. The flip side: that Read/Write does not wait for fn and may
+// already use the new session while fn is still running. Multiple hooks are
+// invoked in registration order; keep them short, since a slow one delays the
+// rest. Hooks registered after the session is closed will never fire.
 //
 // Dispatches are serialised: hooks never run concurrently with each other,
 // and a dispatch is skipped when its session has already been superseded
@@ -672,8 +674,7 @@ func (c *Client) FireOnReconnect(pr PushReply) {
 // fireHooksFor dispatches OnReconnect hooks for s, the session a reconnect
 // just installed. Serialised by fireMu; skipped when the Client is closed
 // or s is no longer the active session (a newer reconnect superseded it
-// and will dispatch its own, fresher PushReply). Must be called without
-// reconnectMu held so hooks can re-enter the Client.
+// and will dispatch its own, fresher PushReply). Call it via dispatchHooks.
 func (c *Client) fireHooksFor(s *session.Session) {
 	c.fireMu.Lock()
 	defer c.fireMu.Unlock()
@@ -681,6 +682,28 @@ func (c *Client) fireHooksFor(s *session.Session) {
 		return
 	}
 	c.FireOnReconnect(pushReplyFrom(s))
+}
+
+// dispatchHooks runs fireHooksFor(s) on its own goroutine and returns a channel
+// closed when the hooks have finished. Hooks must never run on the goroutine
+// that drove the reconnect:
+//
+//   - From Tunnel.Read/Write that is an arbitrary caller holding arbitrary
+//     locks. gVisor calls Tunnel.Write with a TCP endpoint lock held, and the
+//     netstack hook closes every endpoint: run inline, it waits forever for a
+//     lock its own goroutine owns, and every later dial blocks behind it.
+//     Such a caller must not wait on the returned channel either.
+//   - From sessionWatcher, a hook calling Close() would deadlock: Close waits
+//     on watcherWG, which the watcher holds until the hook returns.
+//
+// Must be called without reconnectMu held so hooks can re-enter the Client.
+func (c *Client) dispatchHooks(s *session.Session) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.fireHooksFor(s)
+	}()
+	return done
 }
 
 // Dial brings up the session. ctx scopes the handshake only — once Dial
@@ -901,11 +924,9 @@ func (c *Client) session() *session.Session {
 func (c *Client) reconnect(callCtx context.Context, failed *session.Session, initialDelay time.Duration) error {
 	installed, err := c.reconnectInstall(callCtx, failed, initialDelay)
 	if installed != nil {
-		// Fire OnReconnect hooks only AFTER reconnectMu is released. A user
-		// hook that re-enters the Client — Close(), or Tunnel.Read/Write that
-		// itself triggers reconnect on a born-broken session — would
-		// otherwise deadlock on that non-reentrant mutex.
-		c.fireHooksFor(installed)
+		// Not awaited: the caller is inside Tunnel.Read/Write and may hold
+		// locks a hook needs — see dispatchHooks.
+		c.dispatchHooks(installed)
 	}
 	return err
 }
@@ -1217,18 +1238,10 @@ func (c *Client) sessionWatcher() {
 			"reason", re.Reason, "delay", re.Delay)
 		installed, rcErr := c.reconnectInstall(c.ctx, s, re.Delay)
 		if installed != nil {
-			// Dispatch hooks on a helper goroutine and abandon it if the
-			// Client is closed meanwhile. A hook that calls Close() from
-			// here would otherwise deadlock: Close waits on watcherWG,
-			// which this very goroutine holds until the hook returns.
-			// fireMu still serialises the dispatch with every other one.
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				c.fireHooksFor(installed)
-			}()
+			// Wait for the hooks, but abandon them if the Client is closed
+			// meanwhile (possibly by a hook) — see dispatchHooks.
 			select {
-			case <-done:
+			case <-c.dispatchHooks(installed):
 			case <-c.ctx.Done():
 				return
 			}

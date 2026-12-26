@@ -79,9 +79,7 @@ func newLayerTable() *layerTable {
 }
 
 // Install registers a layer, returning any different layer it displaced under
-// the same key-id (nil if none) so the caller can Close it. A displacement
-// only happens in the fast-rekey wrap-around case (key-id recycled before the
-// previous holder's transition window elapsed); leaving the old layer in place
+// the same key-id (nil if none) so the caller can Close it; an orphaned layer
 // would leak its write/tick goroutines.
 func (t *layerTable) Install(kid uint8, l *reliable.Layer) (displaced *reliable.Layer) {
 	t.mu.Lock()

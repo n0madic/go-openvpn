@@ -1251,6 +1251,14 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 				"server_kid", kid, "active_kid", active, "expected_kid", nextKeyID(active))
 			return
 		}
+		if opcode == proto.PControlHardResetServerV2 {
+			// Always sent on key-id 0, whose layer is gone after the first
+			// rekey. Still count it, or hardResetWatch would go blind for the
+			// rest of the session.
+			s.statsStrayHandshake.Add(1)
+			s.statsHardResetIn.Add(1)
+			return
+		}
 		s.log.Debug("control packet for unknown key-id", "kid", kid, "opcode", opcode)
 		return
 	}

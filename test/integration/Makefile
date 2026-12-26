@@ -23,11 +23,12 @@ up: pki
 	docker compose up -d --build
 
 wait:
-	@printf "Waiting for OpenVPN servers (tls-crypt + tls-auth x2) to be ready"
+	@printf "Waiting for OpenVPN servers (tls-crypt, tls-auth x2, TCP) to be ready"
 	@for i in $$(seq 1 30); do \
 	    if docker compose logs openvpn 2>&1 | grep -q "Initialization Sequence Completed" && \
 	       docker compose logs openvpn-tlsauth 2>&1 | grep -q "Initialization Sequence Completed" && \
-	       docker compose logs openvpn-tlsauth-normal 2>&1 | grep -q "Initialization Sequence Completed"; then \
+	       docker compose logs openvpn-tlsauth-normal 2>&1 | grep -q "Initialization Sequence Completed" && \
+	       docker compose logs openvpn-tcp 2>&1 | grep -q "Initialization Sequence Completed"; then \
 	        echo " — ready."; \
 	        exit 0; \
 	    fi; \
@@ -35,7 +36,7 @@ wait:
 	    sleep 1; \
 	done; \
 	echo " — TIMED OUT. Last logs:"; \
-	docker compose logs openvpn openvpn-tlsauth openvpn-tlsauth-normal | tail -40; \
+	docker compose logs openvpn openvpn-tlsauth openvpn-tlsauth-normal openvpn-tcp | tail -40; \
 	exit 1
 
 down:

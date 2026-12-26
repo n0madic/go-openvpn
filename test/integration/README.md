@@ -99,6 +99,7 @@ through the SOCKS5 proxy).
 | `TestRealPingGateway` | Full data path: AEAD seal/open round-trip via the actual TUN device + container kernel ICMP responder |
 | `TestRealExitNotify` | `Client.Close()` makes the server log `CC-EEN exit message received by peer` (explicit-exit-notify is reaching the wire) |
 | `TestRealRekey` | `Client.Rekey()` triggers a soft-reset; data continues to flow under the new key-id |
+| `TestRealTCPServerInitiatedRekey` | Three **server-initiated** rekeys over **TCP** (TCP/1198, `reneg-sec 5`) without the server dropping the connection — over TCP any stray control packet on the old key-id is a fatal TLS error |
 
 ### Userspace netstack adapter (`pkg/netstack/`)
 
@@ -119,10 +120,11 @@ docker server, then drives it from an in-process SOCKS5 client.
 | `TestRealSOCKS5AuthSuccess` | `-socks-auth alice:wonderland` accepts the matching credentials and forwards bytes |
 | `TestRealSOCKS5AuthBadCreds` | Same daemon rejects mismatched password during RFC 1929 subnegotiation |
 | `TestRealSOCKS5UDPAssociate` | UDP ASSOCIATE: SOCKS5-wrapped datagram → 10.8.0.1:8080 UDP echo → wrapped reply back |
+| `TestRealReconnectUnderLoadKeepsStackUsable` | The session is restarted repeatedly while gVisor is saturating the tunnel; new dials keep working after every reconnect (the reconnect hook must not run on the goroutine inside `Tunnel.Write`) |
 
 ## Server configuration
 
-Two servers share one Docker image (config path selected by `$OVPN_CONFIG`):
+Four servers share one Docker image (config path selected by `$OVPN_CONFIG`):
 
 `server.conf` — mTLS + tls-crypt-v1 on UDP/1194 (the primary server used by the
 core, netstack and socks5 suites):
@@ -143,6 +145,12 @@ OpenVPN's SHA1 default — matching providers that omit `auth`. Exercised by
 key-direction 1), so the matching client orientation is 0 / Normal. Exercised
 by `TestRealTLSAuthKeyDirectionNormal` and, as the mismatch targets, by
 `TestRealTLSAuthKeyDirectionMismatchFails`.
+
+`server-tcp.conf` — the tls-crypt server on **TCP/1198** (`openvpn-tcp`
+service) with `reneg-sec 5`, so the server itself starts a rekey every few
+seconds. OpenVPN treats every soft TLS error as fatal on TCP but only logs it on
+UDP, so rekey protocol slips show up here and nowhere else. Exercised by
+`TestRealTCPServerInitiatedRekey`.
 
 ## PKI structure
 

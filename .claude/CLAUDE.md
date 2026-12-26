@@ -47,9 +47,11 @@ make clean                 # also wipe ./pki
 ```
 
 `make test` runs two invocations sequentially:
-1. `test/integration/` (core library; runs against three servers — tls-crypt
+1. `test/integration/` (core library; runs against four servers — tls-crypt
    on UDP/1194, tls-auth with server key-direction 0 on 1196, tls-auth with
-   server key-direction 1 on 1197 so a client `key-direction 0` is covered)
+   server key-direction 1 on 1197 so a client `key-direction 0` is covered,
+   and tls-crypt on TCP/1198 with `reneg-sec 5` for server-initiated rekey —
+   OpenVPN's soft TLS errors are fatal on TCP but only logged on UDP)
 2. `cmd/openvpn2socks/` (SOCKS5 daemon, 5 e2e tests) — also the end-to-end
    coverage of the pkg/netstack adapter over go-tun2net (the userspace TCP/IP
    stack itself is tested upstream in go-tun2net).
@@ -217,9 +219,15 @@ internal/session         Orchestrator. Goroutines per active session
   Hooks fire after `reconnectMu` is released (so they may call `Close` or
   Tunnel I/O), serialised by `fireMu`; a dispatch is skipped if its session
   was already superseded or the Client closed, so a stale PushReply never
-  lands after a fresher one. The `sessionWatcher` runs its dispatch on a
-  helper goroutine it abandons on `c.ctx.Done()` — otherwise a hook calling
-  `Close()` would deadlock on `watcherWG.Wait()`.
+  lands after a fresher one. Hooks always run on their own goroutine
+  (`dispatchHooks`), **never on the one that drove the reconnect**:
+  - a `Tunnel.Read/Write` caller holds unknown locks — gVisor calls
+    `Tunnel.Write` with a TCP endpoint lock held and the netstack hook closes
+    that same endpoint, so running it inline self-deadlocks the whole stack
+    ("reconnect successful", then every dial hangs — issue #14). This path does
+    not wait for the hooks at all;
+  - the `sessionWatcher` waits, but abandons the wait on `c.ctx.Done()` —
+    otherwise a hook calling `Close()` would deadlock on `watcherWG.Wait()`.
 
 ### Key protocol nuances (caught against real OpenVPN — preserve when editing)
 
@@ -240,6 +248,17 @@ internal/session         Orchestrator. Goroutines per active session
    (the TLS Hello). `reliable.Layer.Write` blocks on `remoteCond` until
    the peer's hard-reset arrives — strict servers (ProtonVPN) drop the
    TLS Hello otherwise. **Do not** remove this gating.
+5b. **After a rekey nothing may be sent on the old key-id's control channel.**
+   A soft reset moves the server's primary key at once, and it answers any
+   later control packet on the old key-id with "local/remote key IDs out of
+   sync" — logged on UDP, but fatal on TCP (`check_tls_errors_co`), dropping
+   the client on every rekey (issue #14). The trap is `tls.Conn.Close`: it
+   writes a `close_notify`. So `PerformSoftReset` retires the old
+   `reliable.Layer` **before** `installTLSConn` closes the previous conn. The
+   transition window applies to the old *data* slot only. Related:
+   `rekeyWatch` restarts the `Reneg` timer on every key switch, including
+   server-initiated ones — OpenVPN 2.7 refuses a client rekey for up to 60s
+   after the previous one, and over TCP that refusal is fatal too.
 6. **OpenVPN PEM header for tls-crypt static key uses lowercase `key`**:
    `-----BEGIN OpenVPN Static key V1-----`. Both cases are accepted on
    read but emit with lowercase.
@@ -380,7 +399,9 @@ internal/session         Orchestrator. Goroutines per active session
     server no longer has matching state — it replies with
     `P_CONTROL_HARD_RESET_SERVER_V2` ("re-handshake, please"). Our
     `handleControlIn` recognises these via `isStrayUnwrap` and bumps
-    `statsHardResetIn` (a strict subset of `statsStrayHandshake`).
+    `statsHardResetIn` (a strict subset of `statsStrayHandshake`). They
+    always arrive on key-id 0, which has no layer after the first rekey, so
+    the no-layer branch counts them too.
     `session.hardResetWatch` polls that counter every 5s and fires
     `RestartError{Reason:"server hard-reset"}` once the count crosses
     `hardResetThreshold=3`. Belt-and-braces, `session.wakeDetectorWatch`

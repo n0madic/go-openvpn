@@ -3,6 +3,7 @@
 package openvpn
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"slices"
@@ -318,6 +319,45 @@ func TestFireHooksForSkipsSupersededAndClosed(t *testing.T) {
 	c.fireHooksFor(newS)
 	if calls != 1 {
 		t.Fatalf("closed client dispatched hooks: calls=%d, want 1", calls)
+	}
+}
+
+// TestReconnectRunsHooksOffCallerGoroutine verifies that a reconnect driven by
+// Tunnel Read/Write does not run OnReconnect hooks on the I/O caller's
+// goroutine. gVisor calls Tunnel.Write with a TCP endpoint lock held, and the
+// netstack hook closes that very endpoint: run inline, it self-deadlocks and
+// every later dial blocks behind it (issue #14).
+func TestReconnectRunsHooksOffCallerGoroutine(t *testing.T) {
+	t.Parallel()
+
+	c := reconnectClient(t, &Config{}, []Endpoint{epA}, &scriptedDialer{})
+	var endpointLock sync.Mutex
+	hookRan := make(chan struct{})
+	c.OnReconnect(func(PushReply) {
+		endpointLock.Lock()
+		defer endpointLock.Unlock()
+		close(hookRan)
+	})
+
+	reconnected := make(chan error, 1)
+	go func() {
+		endpointLock.Lock()
+		defer endpointLock.Unlock()
+		reconnected <- c.reconnect(context.Background(), nil, 0)
+	}()
+
+	select {
+	case err := <-reconnected:
+		if err != nil {
+			t.Fatalf("reconnect: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconnect deadlocked on a hook that needs a lock held by the I/O caller")
+	}
+	select {
+	case <-hookRan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnReconnect hook never ran")
 	}
 }
 

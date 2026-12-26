@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -1062,6 +1063,142 @@ func TestRekeySoftReset(t *testing.T) {
 			t.Logf("server returned: %v", err)
 		}
 	case <-time.After(2 * time.Second):
+	}
+}
+
+// staleControlRecorder records control packets written on any key-id other than
+// the one the latest SOFT_RESET switched to.
+type staleControlRecorder struct {
+	transport.PacketConn
+	mu         sync.Mutex
+	current    uint8
+	softResets map[uint8]struct{} // key-ids a SOFT_RESET was sent on
+	stale      []string
+}
+
+func (r *staleControlRecorder) WritePacket(ctx context.Context, p []byte) error {
+	if opcode, kid := proto.UnpackOpcodeKID(p[0]); opcode.IsControl() {
+		r.mu.Lock()
+		if opcode == proto.PControlSoftResetV1 {
+			r.current = kid
+			if r.softResets == nil {
+				r.softResets = make(map[uint8]struct{})
+			}
+			r.softResets[kid] = struct{}{}
+		}
+		if kid != r.current {
+			r.stale = append(r.stale, fmt.Sprintf("opcode %v kid %d (current %d)", opcode, kid, r.current))
+		}
+		r.mu.Unlock()
+	}
+	return r.PacketConn.WritePacket(ctx, p)
+}
+
+func (r *staleControlRecorder) stalePackets() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.stale)
+}
+
+func (r *staleControlRecorder) rekeys() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.softResets)
+}
+
+// TestRekeyRestartsRenegTimer verifies that Config.Reneg counts from the last
+// completed rekey, whoever started it, and not from the start of the session.
+func TestRekeyRestartsRenegTimer(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var staticKey [tlscrypt.StaticKeyLen]byte
+	_, _ = rand.Read(staticKey[:])
+	serverWrap, _ := tlscrypt.New(staticKey, tlscrypt.DirectionNormal)
+
+	cTr, sTr := transport.MemoryPair()
+	cert, pool := genSelfSignedCert(t)
+	const cipher = "AES-256-GCM"
+	go func() { _ = runRekeyAwareServer(ctx, sTr, serverWrap, cert, 11, cipher, t) }()
+
+	const reneg = 4 * time.Second
+	rec := &staleControlRecorder{PacketConn: cTr}
+	sess, err := session.DialWithTransport(ctx, session.Config{
+		Network:    "memory",
+		RemoteAddr: "memB",
+		TLSConfig:  &tls.Config{ServerName: "localhost", RootCAs: pool, MinVersion: tls.VersionTLS13},
+		TLSCryptV1: staticKey[:],
+		Ciphers:    []string{cipher},
+		Reneg:      reneg,
+	}, rec)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	time.Sleep(reneg / 2)
+	if err := sess.Rekey(ctx); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+	// Past the session-start deadline (reneg/2 from now, plus the watch's 1s
+	// tick), but before the one counted from the rekey above.
+	time.Sleep(reneg/2 + 1300*time.Millisecond)
+	if got := rec.rekeys(); got != 1 {
+		t.Fatalf("%d rekeys, want 1: the timer was not restarted by the explicit rekey", got)
+	}
+	// The restarted timer still fires.
+	for deadline := time.Now().Add(reneg); rec.rekeys() < 2; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("scheduled rekey never fired after the timer restart")
+		}
+	}
+}
+
+// TestRekeySilencesOldControlChannel verifies that a rekey leaves nothing on
+// the old key-id's control channel — in particular no TLS close_notify from
+// closing the previous tls.Conn. OpenVPN over TCP drops the client on the first
+// such packet (issue #14).
+func TestRekeySilencesOldControlChannel(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var staticKey [tlscrypt.StaticKeyLen]byte
+	_, _ = rand.Read(staticKey[:])
+	serverWrap, _ := tlscrypt.New(staticKey, tlscrypt.DirectionNormal)
+
+	cTr, sTr := transport.MemoryPair()
+	cert, pool := genSelfSignedCert(t)
+	const cipher = "AES-256-GCM"
+	go func() { _ = runRekeyAwareServer(ctx, sTr, serverWrap, cert, 11, cipher, t) }()
+
+	rec := &staleControlRecorder{PacketConn: cTr}
+	sess, err := session.DialWithTransport(ctx, session.Config{
+		Network:    "memory",
+		RemoteAddr: "memB",
+		TLSConfig:  &tls.Config{ServerName: "localhost", RootCAs: pool, MinVersion: tls.VersionTLS13},
+		TLSCryptV1: staticKey[:],
+		Ciphers:    []string{cipher},
+	}, rec)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// Long enough for the pending ACKs of a finished handshake to go out
+	// (reliable.AckFlushDelay) and for a stray packet to show up.
+	const settle = 10 * reliable.AckFlushDelay
+	for i := range 2 {
+		time.Sleep(settle)
+		if err := sess.Rekey(ctx); err != nil {
+			t.Fatalf("rekey %d: %v", i, err)
+		}
+		time.Sleep(settle)
+		if stale := rec.stalePackets(); len(stale) > 0 {
+			t.Fatalf("rekey %d: control packets on a retired key-id: %v", i, stale)
+		}
+		echoCheck(t, sess, []byte("after-rekey"))
 	}
 }
 

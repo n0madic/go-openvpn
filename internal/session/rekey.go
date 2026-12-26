@@ -105,14 +105,24 @@ func classifyAutoRekey(err error, shuttingDown bool) autoRekeyOutcome {
 
 // rekeyWatch fires PerformSoftReset when a rekey condition is reached. If
 // the rekey genuinely fails, the session is closed with a RestartError.
+//
+// The renegotiation interval counts from the last key switch, whoever started
+// it (upstream: ks->established). Counting from our own rekeys only would fire
+// a second one right after a server-initiated rekey, and OpenVPN 2.7 refuses a
+// rekey for up to 60s after the previous one — fatally so over TCP.
 func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	kid := s.slots.ActiveKID()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if active := s.slots.ActiveKID(); active != kid {
+				kid = active
+				state.Reset(time.Now())
+			}
 			if !state.Check(s.slots.Active(), time.Now()) {
 				continue
 			}
@@ -163,8 +173,9 @@ func newRekeyManager(s *Session, transitionWindow time.Duration) *rekeyManager {
 
 // PerformSoftReset executes a single soft-reset rekey cycle: creates a new
 // reliable.Layer for the next key-id, runs P_CONTROL_SOFT_RESET_V1 + a fresh
-// TLS handshake + KEY_METHOD 2 + TLS-EKM, installs the new data slot, and
-// schedules retirement of the old slot/layer after the transition window.
+// TLS handshake + KEY_METHOD 2 + TLS-EKM, installs the new data slot, retires
+// the old control-channel layer, and schedules retirement of the old data slot
+// after the transition window.
 //
 // Both client- and server-initiated rekeys converge on the same shared
 // secret since both sides drive the same TLS handshake and EKM export.
@@ -209,9 +220,8 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		}
 	}
 	if displaced := s.layers.Install(newKID, newLayer); displaced != nil {
-		// Fast-rekey wrap-around reused this kid before the previous
-		// holder's transition window elapsed — close the orphan so its
-		// write/tick goroutines don't leak.
+		// Not expected (a finished or failed rekey retires its layer), but
+		// an orphan here would leak its write/tick goroutines.
 		_ = displaced.Close()
 	}
 	if !s.startLayerPumps(newLayer) {
@@ -304,28 +314,34 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	// conn becomes the control channel for post-handshake server messages
 	// (RESTART, INFO, EXIT). installTLSConn closes the previous conn which
 	// shuts down its reader goroutine.
+	//
+	// The old layer must be retired BEFORE that: tls.Conn.Close writes a
+	// close_notify alert, and a live old layer would send it as a control
+	// packet on the old key-id. After a soft reset OpenVPN accepts control
+	// packets on the new key-id only ("local/remote key IDs out of sync");
+	// over UDP that is just logged, over TCP it is fatal and the server drops
+	// the connection. The transition window covers data packets only.
 	s.slots.Install(newSlot, true)
+	s.retireLayer(oldKID)
 	s.installTLSConn(newTLS)
 	s.log.Info("rekey complete, switched outbound", "kid", newKID)
 
-	// 8. Schedule retirement of the old slot + layer after the transition
-	// window. We keep the old slot accepting inbound for the duration to
-	// avoid drops on in-flight packets the server hasn't yet rotated.
+	// 8. Schedule retirement of the old data slot after the transition
+	// window. We keep it accepting inbound for the duration to avoid drops
+	// on in-flight packets the server hasn't yet rotated.
 	//
 	// Deliberately NOT in s.workers: PerformSoftReset can be called from
 	// user goroutines (Client.Rekey, Write-driven forced rekey) that are
 	// not part of s.workers, so registering this here could race with
-	// shutdown's Wait. retireAfter self-terminates on s.ctx.Done().
-	// Capture the exact old slot/layer objects so retirement is identity-
-	// checked: after a key-id wrap-around a later rekey may reinstall this
-	// same kid, and the timer must not evict that fresh holder.
-	oldSlot := s.slots.Get(oldKID)
-	oldLayer := s.layers.Get(oldKID)
-	go m.retireAfter(oldKID, oldSlot, oldLayer)
+	// shutdown's Wait. retireSlotAfter self-terminates on s.ctx.Done().
+	// Capture the exact old slot so retirement is identity-checked: after a
+	// key-id wrap-around a later rekey may reinstall this same kid, and the
+	// timer must not evict that fresh holder.
+	go m.retireSlotAfter(oldKID, s.slots.Get(oldKID))
 	return nil
 }
 
-func (m *rekeyManager) retireAfter(kid uint8, slot *data.Slot, layer *reliable.Layer) {
+func (m *rekeyManager) retireSlotAfter(kid uint8, slot *data.Slot) {
 	timer := time.NewTimer(m.transitionWindow)
 	defer timer.Stop()
 	select {
@@ -334,7 +350,6 @@ func (m *rekeyManager) retireAfter(kid uint8, slot *data.Slot, layer *reliable.L
 	case <-timer.C:
 	}
 	m.s.slots.RetireIf(kid, slot)
-	m.s.retireLayerIf(kid, layer)
 }
 
 // retireLayer closes and removes a layer (no-op if absent).
@@ -345,7 +360,7 @@ func (s *Session) retireLayer(kid uint8) {
 }
 
 // retireLayerIf closes and removes a layer only if the current holder is still
-// the expected object (no-op otherwise). Used by the transition-window timer.
+// the expected object (no-op otherwise).
 func (s *Session) retireLayerIf(kid uint8, want *reliable.Layer) {
 	if l := s.layers.RetireIf(kid, want); l != nil {
 		_ = l.Close()

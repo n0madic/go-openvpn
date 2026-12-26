@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/n0madic/go-openvpn/internal/proto"
 	"github.com/n0madic/go-openvpn/internal/workers"
 )
 
@@ -100,6 +101,21 @@ func TestHardResetWatchFiresOnThresholdCrossing(t *testing.T) {
 		t.Fatalf("closedErr = %T (%v), want *RestartError", err, err)
 	} else if re.Reason != "server hard-reset" {
 		t.Errorf("Reason = %q, want %q", re.Reason, "server hard-reset")
+	}
+}
+
+// TestHardResetCountedWithoutLayer verifies that HARD_RESET_SERVER_V2 still
+// feeds hardResetWatch once key-id 0 has been retired by a rekey: the server
+// always sends it on key-id 0, so no layer is left to route it to.
+func TestHardResetCountedWithoutLayer(t *testing.T) {
+	t.Parallel()
+	s := &Session{log: slog.New(slog.DiscardHandler), layers: newLayerTable()}
+
+	s.handleControlIn([]byte{proto.PackOpcodeKID(proto.PControlHardResetServerV2, 0)}, proto.PControlHardResetServerV2, 0)
+	s.handleControlIn([]byte{proto.PackOpcodeKID(proto.PControlV1, 0)}, proto.PControlV1, 0)
+
+	if got := s.Stats(); got.HardResetIn != 1 || got.StrayHandshake != 1 {
+		t.Fatalf("HardResetIn = %d, StrayHandshake = %d, want 1 and 1", got.HardResetIn, got.StrayHandshake)
 	}
 }
 
