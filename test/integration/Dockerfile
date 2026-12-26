@@ -1,9 +1,9 @@
 # OpenVPN server for integration tests.
-# Pinned to alpine:latest: Alpine stable ships the corresponding mainstream
-# OpenVPN 2.6.x release (currently 2.6.20). Earlier in development the suite
-# was also verified against OpenVPN 2.7.3 via alpine:edge — switch FROM to
-# `alpine:edge` to re-run on the newest line.
-FROM alpine:latest
+# Pinned to the newest Alpine release that ships OpenVPN 2.6.x (2.6.23 at the
+# time of writing), the line this suite targets. Don't use alpine:latest: it
+# moves to a new OpenVPN line on its own. Alpine 3.24+ ships 2.7.x, where
+# TestRealRekey fails since 2.7.10 (see the comment on that test).
+FROM alpine:3.23
 
 RUN apk add --no-cache openvpn iproute2 socat
 

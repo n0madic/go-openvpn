@@ -5,9 +5,11 @@ inside Docker. They exist to catch wire-protocol bugs that our in-process
 simulator can't (since the simulator only implements the same spec we
 coded against).
 
-The Docker image pins to `alpine:latest`, which currently ships OpenVPN
-**2.6.20**. Earlier in development the same suite was run against OpenVPN
-**2.7.3** by changing the Dockerfile to `FROM alpine:edge`.
+The Docker image is pinned to `alpine:3.23`, the newest Alpine release that
+ships OpenVPN **2.6.x** (2.6.23 at the time of writing). To try OpenVPN 2.7.x,
+change the Dockerfile to `FROM alpine:3.25`; since 2.7.10 `TestRealRekey` is
+expected to fail there, because the server refuses a rekey that soon after the
+handshake (see `Client.Rekey`).
 
 ## Requirements
 

@@ -1437,6 +1437,12 @@ func (c *Client) UnderlayLocalAddr() net.Addr { return c.session().UnderlayLocal
 func (c *Client) UnderlayRemoteAddr() net.Addr { return c.session().UnderlayRemoteAddr() }
 
 // Rekey performs a synchronous soft-reset on the current session.
+//
+// OpenVPN 2.7.10+ servers silently refuse a rekey that comes too soon after the
+// previous key exchange, including the initial handshake: by default within 60
+// seconds. Over UDP, Rekey then retries until the server accepts it or ctx
+// expires; in the latter case the session keeps working on the current key and
+// Rekey can be called again later. Over TCP, the server drops the connection.
 func (c *Client) Rekey(ctx context.Context) error { return c.session().Rekey(ctx) }
 
 // Logger returns the slog.Logger configured for this client. Hook consumers

@@ -322,15 +322,15 @@ func waitForServerLog(t *testing.T, marker string, since time.Time, timeout time
 // TestRealRekey verifies that an explicit Client.Rekey() against a real
 // server completes the soft-reset flow and data continues to flow.
 //
-// KNOWN ISSUE: our internal rekey roundtrip (TestRekeySoftReset against the
-// simulated server) succeeds — the client and a server-side simulator agree
-// on the new keys. Against the real OpenVPN 2.6 server, however, the
-// pre-rekey ping works but post-rekey packets are dropped by the server with
-// "Key [1] not initialized (yet)" until ~1 second after the rekey handshake.
-// Even after the state transitions, the server does not seem to accept our
-// post-rekey data packets — likely a per-key-id state-machine detail
-// (transition window, S_PRE_START → S_ACTIVE handshake confirmation) we
-// haven't fully matched. Skipped pending root-cause analysis.
+// It keeps pinging after the rekey because the first packets may be lost: we
+// switch outbound to the new key at once, but the server installs it only after
+// our last control-channel ACK and until then drops data on it with
+// "Key [1] not initialized (yet)".
+// TODO: keep sending on the old key for a while after a rekey, as OpenVPN does
+// (ssl.c, tls_select_encryption_key), so that nothing is lost.
+//
+// OpenVPN 2.7.10+ refuses a rekey this soon after the handshake (see
+// Client.Rekey), so against such a server the test times out in Rekey.
 func TestRealRekey(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

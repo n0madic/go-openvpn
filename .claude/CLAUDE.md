@@ -34,7 +34,7 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, `go build` and
 with that module's own `go` directive version), plus the Docker integration
 suite as a separate job. A new `go.mod` needs a matrix entry there.
 
-### Real-server integration suite (Docker, OpenVPN 2.6.x via `alpine:latest`)
+### Real-server integration suite (Docker, OpenVPN 2.6.x via `alpine:3.23`)
 
 ```bash
 cd test/integration
@@ -56,8 +56,9 @@ make clean                 # also wipe ./pki
    coverage of the pkg/netstack adapter over go-tun2net (the userspace TCP/IP
    stack itself is tested upstream in go-tun2net).
 
-To switch back to OpenVPN 2.7.x: change `FROM alpine:latest` →
-`FROM alpine:edge` in `test/integration/Dockerfile`.
+To try OpenVPN 2.7.x: change `FROM alpine:3.23` → `FROM alpine:3.25` in
+`test/integration/Dockerfile`. Since 2.7.10 `TestRealRekey` is expected to fail
+there: the server refuses a rekey that soon after the handshake.
 
 ### Running individual tests
 
@@ -257,7 +258,7 @@ internal/session         Orchestrator. Goroutines per active session
    `reliable.Layer` **before** `installTLSConn` closes the previous conn. The
    transition window applies to the old *data* slot only. Related:
    `rekeyWatch` restarts the `Reneg` timer on every key switch, including
-   server-initiated ones — OpenVPN 2.7 refuses a client rekey for up to 60s
+   server-initiated ones — OpenVPN 2.7.10+ refuses a client rekey for up to 60s
    after the previous one, and over TCP that refusal is fatal too.
 6. **OpenVPN PEM header for tls-crypt static key uses lowercase `key`**:
    `-----BEGIN OpenVPN Static key V1-----`. Both cases are accepted on

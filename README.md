@@ -345,9 +345,8 @@ cd test/integration
 make all   # pki + up + wait + test + down
 ```
 
-Brings up an actual OpenVPN server in Docker (`alpine:latest`, currently
-OpenVPN 2.6.20; also verified against 2.7.3 via `alpine:edge`) and runs
-the client against it. Tests cover: handshake, ICMP echo through
+Brings up an actual OpenVPN 2.6.x server in Docker (pinned to `alpine:3.23`)
+and runs the client against it. Tests cover: handshake, ICMP echo through
 the data channel, NCP cipher pinning for all three AEAD variants, a full
 soft-reset rekey cycle with end-to-end ping verification,
 explicit-exit-notify (`Close()` triggers the server's

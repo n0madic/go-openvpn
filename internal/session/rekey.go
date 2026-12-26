@@ -108,8 +108,8 @@ func classifyAutoRekey(err error, shuttingDown bool) autoRekeyOutcome {
 //
 // The renegotiation interval counts from the last key switch, whoever started
 // it (upstream: ks->established). Counting from our own rekeys only would fire
-// a second one right after a server-initiated rekey, and OpenVPN 2.7 refuses a
-// rekey for up to 60s after the previous one — fatally so over TCP.
+// a second one right after a server-initiated rekey, and OpenVPN 2.7.10+ refuses
+// a rekey for up to 60s after the previous one — fatally so over TCP.
 func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
