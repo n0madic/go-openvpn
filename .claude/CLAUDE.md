@@ -295,8 +295,15 @@ internal/session         Orchestrator. Goroutines per active session
    tls-auth/tls-crypt key can forge it. An abort before the answer needs no special
    care: the server repeats its own `SOFT_RESET`, which starts `AnswerSoftReset`.
    The same goes for a rekey scheduled by `Reneg`: `rekeyWatch` tries a refused one
-   again an interval later. It restarts the session on its own only if the current
-   key is out of packet-ids, because then nothing more can be sent.
+   again after `renegRetryPause` (5min, or `Reneg` if less), not a whole interval
+   later. It restarts the session on its own only if the current key is out of
+   packet-ids, because then nothing more can be sent.
+   `PeerSeen` can be forged too, by someone who has the shared tls-auth/tls-crypt v1
+   key and sees the traffic. Don't build a defence against that here: one forged
+   `P_CONTROL_V1` with a garbage TLS record, sent to the *server* from the client's
+   (spoofed) address, ends a UDP session at once, with no rekey involved (seen on
+   2.6.23 with tls-crypt v1: "bad record mac", `SIGUSR1[soft,tls-error]`). Only
+   tls-crypt-v2 helps, with a key per client.
 6. **OpenVPN PEM header for tls-crypt static key uses lowercase `key`**:
    `-----BEGIN OpenVPN Static key V1-----`. Both cases are accepted on
    read but emit with lowercase.

@@ -1163,11 +1163,18 @@ func TestRekeyRestartsRenegTimer(t *testing.T) {
 
 // TestScheduledRekeyFails verifies what a failed rekey scheduled by Config.Reneg
 // does to the session. A server that ignores it leaves the session as it was, and
-// it is asked again an interval later. The session ends only if the server had
-// accepted the rekey, or if the current key is used up.
+// it is asked again soon, not a whole interval later. The session ends only if the
+// server had accepted the rekey, or if the current key is used up.
 func TestScheduledRekeyFails(t *testing.T) {
 	t.Parallel()
-	const reneg = 5 * time.Minute
+	const reneg = 4 * session.RenegRetryPause
+	// echoFor keeps the session busy, or else ping-restart would end it.
+	echoFor := func(t *testing.T, sess *session.Session, d time.Duration) {
+		t.Helper()
+		for start := time.Now(); time.Since(start) < d; time.Sleep(10 * time.Second) {
+			echoCheck(t, sess, fmt.Appendf(nil, "after %s", time.Since(start)))
+		}
+	}
 	run := func(name string, check func(*testing.T, *session.Session, *rekeyRecorder)) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1182,25 +1189,36 @@ func TestScheduledRekeyFails(t *testing.T) {
 	run("ignored", func(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
 		rec.set(func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt })
 		start := time.Now()
-		for time.Since(start) < 4*reneg {
-			time.Sleep(10 * time.Second)
-			echoCheck(t, sess, fmt.Appendf(nil, "%s after Dial", time.Since(start)))
-		}
+		echoFor(t, sess, 2*reneg)
 		rec.set(func(r *rekeyRecorder) {
 			r.dropSoftResets = 0
-			// An attempt takes up to two minutes, so there is one every seven.
+			if first := r.softResets[0].Sub(start); first < reneg-time.Second {
+				t.Errorf("first attempt after %s, want %s", first, reneg)
+			}
+			// An attempt sends SOFT_RESETs for one of its two minutes, so the
+			// pause between them is a minute longer than the one between attempts.
 			var pauses []time.Duration
 			for i, at := range r.softResets {
 				if i > 0 && at.Sub(r.softResets[i-1]) > time.Minute {
 					pauses = append(pauses, at.Sub(r.softResets[i-1]))
 				}
 			}
-			if len(pauses) != 2 || slices.Min(pauses) < reneg {
-				t.Errorf("got pauses %v between the attempts, want 2 of at least %s", pauses, reneg)
+			if len(pauses) != 2 || slices.Min(pauses) < session.RenegRetryPause ||
+				slices.Max(pauses) > session.RenegRetryPause+2*time.Minute {
+				t.Errorf("got pauses %v between the attempts, want 2 of about %s", pauses, session.RenegRetryPause)
 			}
 		})
-		rec.waitDataOut(t, 1, 2*reneg)
+		rec.waitDataOut(t, 1, 2*session.RenegRetryPause)
 		echoCheck(t, sess, []byte("after-rekey"))
+	})
+	run("collides with a refused Rekey", func(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
+		echoFor(t, sess, reneg-time.Minute)
+		rec.set(func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt })
+		if err := sess.Rekey(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Rekey: got %v, want a timeout", err)
+		}
+		rec.set(func(r *rekeyRecorder) { r.dropSoftResets = 0 })
+		rec.waitDataOut(t, 1, 2*session.RenegRetryPause)
 	})
 	run("ignored, key used up", func(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
 		rec.set(func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt })
@@ -1213,7 +1231,8 @@ func TestScheduledRekeyFails(t *testing.T) {
 	})
 	run("server silent after TLS", func(t *testing.T, sess *session.Session, rec *rekeyRecorder) {
 		rec.set(func(r *rekeyRecorder) { r.stallAfterTLS = true })
-		time.Sleep(reneg + 3*time.Minute)
+		echoFor(t, sess, reneg)
+		time.Sleep(3 * time.Minute)
 		checkRestarting(t, sess, rec)
 	})
 }

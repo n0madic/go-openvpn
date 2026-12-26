@@ -10,3 +10,6 @@ func ExhaustActiveSlot(t *testing.T, s *Session) {
 	t.Helper()
 	exhaust(t, s.slots.Active())
 }
+
+// RenegRetryPause is renegRetryPause.
+const RenegRetryPause = renegRetryPause

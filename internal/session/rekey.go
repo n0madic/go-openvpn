@@ -37,9 +37,15 @@ const rekeyTimeout = 2 * time.Minute
 // errRekeyTimeout is what a rekey fails with when rekeyTimeout ends it.
 var errRekeyTimeout = fmt.Errorf("server did not finish the rekey within %s: %w", rekeyTimeout, context.DeadlineExceeded)
 
+// renegRetryPause is how long to wait after a scheduled rekey that brought no new
+// key. The key is overdue by then, so don't wait for a whole interval again. Each
+// attempt logs a warning and takes up to rekeyTimeout, so don't hurry either.
+const renegRetryPause = 5 * time.Minute
+
 // rekeyState tracks the conditions under which a rekey must fire.
 type rekeyState struct {
-	startTime time.Time
+	keySince  time.Time     // when the current key was installed
+	due       time.Time     // when to rekey, unless reneg is 0
 	reneg     time.Duration // 0 disables time-based trigger
 	triggered atomic.Bool
 }
@@ -48,7 +54,9 @@ func newRekeyState(reneg time.Duration, clock func() time.Time) *rekeyState {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &rekeyState{startTime: clock(), reneg: reneg}
+	r := &rekeyState{reneg: reneg}
+	r.Reset(clock())
+	return r
 }
 
 // Check reports whether a rekey condition has been reached. Once true, it
@@ -57,7 +65,7 @@ func (r *rekeyState) Check(slot *data.Slot, now time.Time) bool {
 	if r.triggered.Load() {
 		return true
 	}
-	if r.reneg > 0 && now.Sub(r.startTime) >= r.reneg {
+	if r.reneg > 0 && !now.Before(r.due) {
 		r.triggered.Store(true)
 		return true
 	}
@@ -75,7 +83,17 @@ func (r *rekeyState) Trigger() { r.triggered.Store(true) }
 // Called after a successful rekey.
 func (r *rekeyState) Reset(now time.Time) {
 	r.triggered.Store(false)
-	r.startTime = now
+	r.keySince = now
+	r.due = now.Add(r.reneg)
+}
+
+// Postpone clears the trigger after a rekey that brought no new key, and returns
+// how long the watchdog now waits before it tries again.
+func (r *rekeyState) Postpone(now time.Time) time.Duration {
+	pause := min(r.reneg, renegRetryPause)
+	r.triggered.Store(false)
+	r.due = now.Add(pause)
+	return pause
 }
 
 // autoRekeyOutcome classifies a scheduled PerformSoftReset result.
@@ -86,14 +104,14 @@ const (
 	autoRekeyDone autoRekeyOutcome = iota
 	// autoRekeyConcurrent: another rekey (server-initiated or Client.Rekey)
 	// was already running and will install fresh keys itself. Benign —
-	// treat it as this interval's rekey instead of killing the session.
+	// don't kill the session, only check back later in case it fails.
 	autoRekeyConcurrent
 	// autoRekeyShutdown: the session is closing (ErrClosed, or the worker
 	// ctx was cancelled), or the failed rekey itself has cost it. Exit
 	// quietly; a deliberate Close must not be relabelled as a RestartError.
 	autoRekeyShutdown
 	// autoRekeyRefused: the server did not accept the rekey, but the current
-	// key is still good. Go on with it and ask again an interval later.
+	// key is still good. Go on with it and ask again after renegRetryPause.
 	autoRekeyRefused
 	// autoRekeyFailed: there is no new key, and the current one is used up.
 	autoRekeyFailed
@@ -120,7 +138,7 @@ func classifyAutoRekey(err error, shuttingDown, keyExhausted bool) autoRekeyOutc
 
 // rekeyWatch fires PerformSoftReset when a rekey condition is reached. A rekey the
 // server does not accept is no reason to restart a working session, so it is tried
-// again an interval later, unless the current key is used up. PerformSoftReset
+// again after renegRetryPause, unless the current key is used up. PerformSoftReset
 // itself takes care of one that fails after the server has accepted it.
 //
 // The renegotiation interval counts from the last key exchange, whoever started
@@ -149,18 +167,18 @@ func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 			case autoRekeyDone:
 				state.Reset(time.Now())
 			case autoRekeyConcurrent:
-				// The concurrent rekey installs the new keys; restart the
-				// renegotiation timer rather than stacking a second rekey
-				// right behind it. The SendPID threshold in Check still
-				// guards the key if that concurrent rekey fails.
+				// The concurrent rekey installs the new keys, which restarts
+				// the renegotiation timer above. Don't stack a second rekey
+				// right behind it, but do come back if it fails.
 				s.log.Debug("auto-rekey skipped: another rekey is in progress")
-				state.Reset(time.Now())
+				state.Postpone(time.Now())
 			case autoRekeyShutdown:
 				return
 			case autoRekeyRefused:
+				now := time.Now()
+				pause := state.Postpone(now)
 				s.log.Warn("server did not accept the scheduled rekey, keeping the current key",
-					"err", err, "retry_in", state.reneg)
-				state.Reset(time.Now())
+					"err", err, "key_age", now.Sub(state.keySince).Round(time.Second), "retry_in", pause)
 			case autoRekeyFailed:
 				s.log.Error("auto-rekey failed, closing session", "err", err)
 				// Record a RestartError so CloseErr() is non-nil and

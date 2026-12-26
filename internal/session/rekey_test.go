@@ -32,6 +32,41 @@ func TestRekeyState_TimeTrigger(t *testing.T) {
 	}
 }
 
+// TestRekeyState_Postpone verifies that a rekey without a new key is tried again
+// soon, and that a new key brings back the full interval.
+func TestRekeyState_Postpone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ reneg, want time.Duration }{
+		{time.Hour, renegRetryPause},
+		{renegRetryPause, renegRetryPause},
+		{10 * time.Second, 10 * time.Second},
+	} {
+		now := time.Now()
+		r := newRekeyState(tc.reneg, func() time.Time { return now })
+		checkDue := func(what string, after time.Duration) {
+			t.Helper()
+			if r.Check(nil, now.Add(after-time.Second)) || !r.Check(nil, now.Add(after)) {
+				t.Errorf("reneg %s, %s: want a rekey after exactly %s", tc.reneg, what, after)
+			}
+		}
+		checkDue("new session", tc.reneg)
+		now = now.Add(tc.reneg)
+		if got := r.Postpone(now); got != tc.want {
+			t.Errorf("reneg %s: Postpone returned %s, want %s", tc.reneg, got, tc.want)
+		}
+		checkDue("postponed", tc.want)
+		r.Postpone(now)
+		r.Reset(now)
+		checkDue("new key", tc.reneg)
+	}
+
+	r := newRekeyState(0, nil)
+	r.Postpone(time.Now())
+	if r.Check(nil, time.Now().Add(time.Hour)) {
+		t.Error("Postpone started the timer of a session without Reneg")
+	}
+}
+
 func TestRekeyState_PacketIDTrigger(t *testing.T) {
 	t.Parallel()
 	r := newRekeyState(0, nil)
