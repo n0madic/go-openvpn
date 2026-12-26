@@ -7,8 +7,13 @@
 # Run with no args. Idempotent: if pki/ca.crt already exists, this is a no-op.
 set -euo pipefail
 
-PKI="$(cd "$(dirname "$0")" && pwd)/pki"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+PKI="$DIR/pki"
 mkdir -p "$PKI"
+
+# Same Alpine release as the servers, so there is one version to keep supported.
+ALPINE_VERSION="$(sed -n 's/^ARG ALPINE_VERSION=//p' "$DIR/Dockerfile")"
+: "${ALPINE_VERSION:?no ARG ALPINE_VERSION in $DIR/Dockerfile}"
 
 if [ -f "$PKI/ca.crt" ] && [ -f "$PKI/tlscrypt.key" ] && [ -f "$PKI/tlsauth.key" ]; then
     echo "PKI already present at $PKI — nothing to do."
@@ -17,7 +22,7 @@ fi
 
 echo "Generating PKI at $PKI ..."
 
-docker run --rm -i -v "$PKI":/pki alpine:3.20 sh -eu <<'SH'
+docker run --rm -i -v "$PKI":/pki "alpine:$ALPINE_VERSION" sh -eu <<'SH'
 apk add --no-cache openvpn openssl > /dev/null
 
 cd /pki

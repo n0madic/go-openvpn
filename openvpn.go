@@ -1444,9 +1444,13 @@ func (c *Client) UnderlayRemoteAddr() net.Addr { return c.session().UnderlayRemo
 //
 // OpenVPN 2.7.10+ servers silently refuse a rekey that comes too soon after the
 // previous key exchange, including the initial handshake: by default within 60
-// seconds. Rekey then keeps asking for about a minute. It returns only when the
-// server has accepted or ctx is done, so give ctx a deadline. If it expires, the
-// session keeps working on the current key and Rekey can be called again later.
+// seconds. Rekey then keeps asking for about a minute. After a refusal the session
+// keeps working on the current key and Rekey can be called again later.
+//
+// Rekey fails when ctx is done, or after two minutes at the latest; the latter is
+// a context.DeadlineExceeded too, even if ctx has no deadline. If the server had
+// accepted the rekey by then, data still flows on the current key, but another
+// Rekey can't succeed; RequestRestart gets a fresh session.
 func (c *Client) Rekey(ctx context.Context) error { return c.session().Rekey(ctx) }
 
 // Logger returns the slog.Logger configured for this client. Hook consumers

@@ -455,6 +455,84 @@ func TestAckFlushTimeBased(t *testing.T) {
 	}
 }
 
+// TestFlushAcks verifies that FlushAcks sends every pending ACK at once and
+// returns only after the writer is done with them.
+func TestFlushAcks(t *testing.T) {
+	t.Parallel()
+	const pending = MaxAcksPerPacket + 3 // more than one packet can carry
+	l := New(Config{LocalSessionID: 1})
+	defer func() { _ = l.Close() }()
+	if err := l.FlushAcks(t.Context()); err != nil {
+		t.Fatalf("nothing to flush: %v", err)
+	}
+	for pid := range uint32(pending) {
+		if err := l.HandleInbound(InPacket{Opcode: proto.PControlV1, SessionID: 2, Payload: proto.ControlPayload{MessagePID: pid}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- l.FlushAcks(t.Context()) }()
+	for acked := 0; acked < pending; {
+		out := <-l.Outbound()
+		if !out.IsAck() {
+			t.Fatalf("got %v, want a standalone ACK", out.Opcode)
+		}
+		acked += len(out.Ack.Acks)
+		select {
+		case err := <-done:
+			t.Fatalf("returned (err %v) before the writer was done", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		l.Written()
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("still waiting although everything is written")
+	}
+}
+
+// TestFlushAcksAborts verifies that FlushAcks doesn't outlive its ctx or the
+// layer when the writer is stuck.
+func TestFlushAcksAborts(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("gave up")
+	for name, tc := range map[string]struct {
+		abort func(*Layer, context.CancelCauseFunc)
+		want  error
+	}{
+		"ctx":   {func(_ *Layer, cancel context.CancelCauseFunc) { cancel(sentinel) }, sentinel},
+		"Close": {func(l *Layer, _ context.CancelCauseFunc) { _ = l.Close() }, ErrClosed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			l := New(Config{LocalSessionID: 1})
+			defer func() { _ = l.Close() }()
+			if err := l.HandleInbound(InPacket{Opcode: proto.PControlV1, SessionID: 2}); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- l.FlushAcks(ctx) }()
+			<-l.Outbound() // taken by the writer, but never reported as written
+			tc.abort(l, cancel)
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("still waiting")
+			}
+		})
+	}
+}
+
 func TestReadAfterCloseReturnsEOF(t *testing.T) {
 	t.Parallel()
 	l := New(Config{LocalSessionID: 1})

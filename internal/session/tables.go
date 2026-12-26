@@ -3,6 +3,7 @@
 package session
 
 import (
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -28,12 +29,16 @@ func newSlotTable() *slotTable {
 	return &slotTable{byKID: make(map[uint8]*data.Slot)}
 }
 
-// Install registers a slot under its key-id as the newest one. If makeActive is
-// true, the slot also becomes the outbound target; otherwise that takes a later
-// Activate.
+// Install registers a slot under its key-id as the newest one, next to the slot
+// that was the newest until now. Older ones are dropped: the server has freed them
+// by the time a further key exchange is finished (ssl.c, key_state_soft_reset). If
+// makeActive is true, the slot also becomes the outbound target; otherwise that
+// takes a later Activate.
 func (t *slotTable) Install(s *data.Slot, makeActive bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	previous := t.NewestKID()
+	maps.DeleteFunc(t.byKID, func(kid uint8, _ *data.Slot) bool { return kid != previous })
 	t.byKID[s.KeyID] = s
 	t.newest.Store(uint32(s.KeyID))
 	if makeActive {

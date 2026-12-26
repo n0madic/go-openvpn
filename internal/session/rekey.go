@@ -28,6 +28,15 @@ var ErrRekeyRequired = errors.New("session: rekey required")
 // running.
 var ErrRekeyInProgress = errors.New("session: rekey already in progress")
 
+// rekeyTimeout bounds every rekey, whatever ctx the caller passes, because a
+// stuck one also keeps all later ones out (ErrRekeyInProgress). The last
+// retransmit of our SOFT_RESET leaves after 63s (reliable.MaxRetransmits); from
+// there OpenVPN gives the key exchange hand-window, 60s by default.
+const rekeyTimeout = 2 * time.Minute
+
+// errRekeyTimeout is what a rekey fails with when rekeyTimeout ends it.
+var errRekeyTimeout = fmt.Errorf("server did not finish the rekey within %s: %w", rekeyTimeout, context.DeadlineExceeded)
+
 // rekeyState tracks the conditions under which a rekey must fire.
 type rekeyState struct {
 	startTime time.Time
@@ -126,9 +135,7 @@ func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 			if !state.Check(s.slots.Newest(), time.Now()) {
 				continue
 			}
-			rekeyCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			err := s.rekeyMgr.PerformSoftReset(rekeyCtx)
-			cancel()
+			err := s.rekeyMgr.PerformSoftReset(ctx)
 			switch classifyAutoRekey(err, ctx.Err() != nil || s.closed.Load()) {
 			case autoRekeyDone:
 				state.Reset(time.Now())
@@ -162,14 +169,23 @@ type rekeyManager struct {
 	mu               sync.Mutex
 	inProgress       bool
 	transitionWindow time.Duration
+	// endTransition stops the finishTransition of the last rekey. Used only while
+	// inProgress is held.
+	endTransition context.CancelFunc
 }
 
 func newRekeyManager(s *Session, transitionWindow time.Duration) *rekeyManager {
 	if transitionWindow <= 0 {
-		transitionWindow = 60 * time.Second
+		transitionWindow = defaultTransitionWindow
 	}
-	return &rekeyManager{s: s, transitionWindow: transitionWindow}
+	return &rekeyManager{s: s, transitionWindow: transitionWindow, endTransition: func() {}}
 }
+
+// defaultTransitionWindow is how long the old key is accepted after a rekey. The
+// server may send on it for min(hand-window, reneg-sec/2), and hand-window is a
+// server setting we don't learn. So take OpenVPN's own limit for the old key, the
+// default of tran-window. It costs nothing: the next rekey drops the key anyway.
+const defaultTransitionWindow = time.Hour
 
 // maxOutboundHold caps how long outbound data stays on the old key after a
 // rekey. Same as OpenVPN's default hand-window.
@@ -195,7 +211,21 @@ func outboundHold(reneg, transitionWindow time.Duration) time.Duration {
 // Both client- and server-initiated rekeys converge on the same shared
 // secret since both sides drive the same TLS handshake and EKM export.
 // PUSH_REPLY is NOT re-sent — pushed options remain session-scoped.
+//
+// It takes rekeyTimeout at most. If it fails, data stays on the current key. That
+// is harmless as long as the server has not accepted the SOFT_RESET. Once it has,
+// it no longer takes control packets on the old key-id, so the session can neither
+// rekey again nor hear from the server; only rekeyWatch restarts it then.
 func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
+	return m.softReset(ctx, false)
+}
+
+// AnswerSoftReset is PerformSoftReset for a rekey the server has started.
+func (m *rekeyManager) AnswerSoftReset(ctx context.Context) error {
+	return m.softReset(ctx, true)
+}
+
+func (m *rekeyManager) softReset(ctx context.Context, serverStarted bool) error {
 	// Reject on already-closing sessions before doing any work. Without this
 	// check, an externally-triggered rekey (Client.Rekey / Write-driven
 	// forced rekey) that races with Close could lose the new layer's pumps
@@ -218,11 +248,27 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		m.mu.Unlock()
 	}()
 
+	ctx, cancel := context.WithTimeoutCause(ctx, rekeyTimeout, errRekeyTimeout)
+	defer cancel()
+
 	s := m.s
 	oldSlot := s.slots.Newest()
 	oldKID := oldSlot.KeyID
 	newKID := nextKeyID(oldKID)
+	oldLayer := s.layers.Get(oldKID)
 	s.log.Info("rekey starting", "old_kid", oldKID, "new_kid", newKID)
+
+	// The server accepts a SOFT_RESET only after our last ACK of the previous key
+	// exchange (ssl.c, S_GENERATED_KEYS). Until then it is a "key IDs out of sync"
+	// error, which drops the client over TCP. That ACK may still be waiting for a
+	// piggyback opportunity, so it has to be on the wire before we go on.
+	// If the server has started this rekey, it has that ACK, and any other one on
+	// the old key-id would be out of sync by now.
+	if oldLayer != nil && !serverStarted {
+		if err := oldLayer.FlushAcks(ctx); err != nil {
+			return fmt.Errorf("rekey: flush ACKs: %w", err)
+		}
+	}
 	// Outbound may still be held on the key before oldSlot. A soft reset makes
 	// the server free that one (ssl.c, key_state_soft_reset).
 	s.switchOutbound(oldSlot)
@@ -232,7 +278,7 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		LocalSessionID: s.localSID,
 		InitialKeyID:   newKID,
 	})
-	if oldLayer := s.layers.Get(oldKID); oldLayer != nil {
+	if oldLayer != nil {
 		if sid, ok := oldLayer.RemoteSessionID(); ok {
 			// Pre-seed remote SID so ACKs from the start are valid.
 			newLayer.SetRemoteSessionID(sid)
@@ -252,81 +298,15 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		return ErrClosed
 	}
 
-	// 2. Send the initial packet on the new layer: P_CONTROL_SOFT_RESET_V1.
-	// This carries msg_pid 0 of the new reliable channel and signals the
-	// server to start its own rekey handshake.
-	if err := newLayer.SendHardReset(proto.PControlSoftResetV1); err != nil {
-		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: send soft reset: %w", err)
-	}
-
-	// 3. Run a fresh TLS client handshake over the new layer.
-	newAdapter := reliable.NewAdapter(newLayer, s.transport.LocalAddr(), s.transport.RemoteAddr())
-	newTLS := tls.Client(newAdapter, s.tlsConfig)
-	if err := newTLS.HandshakeContext(ctx); err != nil {
-		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: TLS handshake: %w", err)
-	}
-
-	// 4. Exchange KEY_METHOD 2. No PUSH_REQUEST on rekey — server keeps
-	// the previously pushed options.
-	clientKM, err := buildRekeyClientKM(s)
-	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
+	// 2-6. Run the key exchange on it.
+	var newTLS *tls.Conn
+	var newSlot *data.Slot
+	if err := control.RunBound(ctx, newLayer, func() (err error) {
+		newTLS, newSlot, err = s.negotiateRekey(ctx, newLayer)
 		return err
-	}
-	cmBytes, err := proto.MarshalKeyMethod2(clientKM)
-	if err != nil {
-		_ = newTLS.Close()
+	}); err != nil {
 		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: marshal KEY_METHOD 2: %w", err)
-	}
-	if _, err := newTLS.Write(cmBytes); err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: write KEY_METHOD 2: %w", err)
-	}
-	// Erase the pre_master copies (struct + marshalled wire buffer) — see
-	// the same pattern in control.Run().
-	clear(clientKM.PreMaster[:])
-	clear(cmBytes)
-	if _, err := control.ReadKeyMethod2(newTLS, true, false); err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: read server KEY_METHOD 2: %w", err)
-	}
-
-	// 5. Derive new data-channel keys via TLS-EKM on the new TLS session.
-	cs := newTLS.ConnectionState()
-	mat, err := cs.ExportKeyingMaterial(control.ExportLabel, nil, control.DataKeyMaterialLen)
-	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: TLS-EKM: %w", err)
-	}
-	defer clear(mat)
-	keyLen, err := control.AEADKeyLen(s.cipher)
-	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
-		return err
-	}
-
-	// 6. Build the new data slot.
-	newSlot, err := data.NewSlot(data.SlotConfig{
-		KeyID:   newKID,
-		PeerID:  s.peerID,
-		Cipher:  s.cipher,
-		SendKey: mat[0:keyLen],
-		SendIV:  [data.ImplicitIVLen]byte(mat[64 : 64+data.ImplicitIVLen]),
-		RecvKey: mat[128 : 128+keyLen],
-		RecvIV:  [data.ImplicitIVLen]byte(mat[192 : 192+data.ImplicitIVLen]),
-	})
-	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
-		return fmt.Errorf("rekey: build slot: %w", err)
+		return fmt.Errorf("rekey: %w", err)
 	}
 
 	// 7. The new slot accepts inbound data from now on, and the new TLS conn
@@ -346,13 +326,90 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	s.log.Info("rekey complete", "kid", newKID)
 
 	// 8. Move outbound to the new slot and drop the old one in the background.
-	//
-	// Deliberately NOT in s.workers: PerformSoftReset can be called from
-	// user goroutines (Client.Rekey, Write-driven forced rekey) that are
-	// not part of s.workers, so registering this here could race with
-	// shutdown's Wait. finishTransition self-terminates on s.ctx.Done().
-	go m.finishTransition(oldSlot, newSlot)
+	m.startTransition(oldSlot, newSlot)
 	return nil
+}
+
+// startTransition runs finishTransition in the background, in place of the one of
+// the previous rekey. Otherwise a server that rekeys every few seconds would pile
+// them up for a whole transitionWindow.
+//
+// Deliberately NOT in s.workers: PerformSoftReset can be called from user
+// goroutines (Client.Rekey, Write-driven forced rekey) that are not part of
+// s.workers, so registering this here could race with shutdown's Wait.
+// finishTransition self-terminates when s.ctx is done.
+func (m *rekeyManager) startTransition(oldSlot, newSlot *data.Slot) {
+	m.endTransition()
+	ctx, cancel := context.WithCancel(m.s.ctx)
+	m.endTransition = cancel
+	go m.finishTransition(ctx, oldSlot, newSlot)
+}
+
+// negotiateRekey runs steps 2-6 of a soft reset over the layer of the new key-id:
+// everything up to the data slot with the new keys. The caller cleans up the layer
+// on error.
+func (s *Session) negotiateRekey(ctx context.Context, layer *reliable.Layer) (*tls.Conn, *data.Slot, error) {
+	// 2. Send the initial packet on the new layer: P_CONTROL_SOFT_RESET_V1.
+	// This carries msg_pid 0 of the new reliable channel and signals the
+	// server to start its own rekey handshake.
+	if err := layer.SendHardReset(proto.PControlSoftResetV1); err != nil {
+		return nil, nil, fmt.Errorf("send soft reset: %w", err)
+	}
+
+	// 3. Run a fresh TLS client handshake over the new layer.
+	adapter := reliable.NewAdapter(layer, s.transport.LocalAddr(), s.transport.RemoteAddr())
+	tlsConn := tls.Client(adapter, s.tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, nil, fmt.Errorf("TLS handshake: %w", err)
+	}
+
+	// 4. Exchange KEY_METHOD 2. No PUSH_REQUEST on rekey — server keeps
+	// the previously pushed options.
+	clientKM, err := buildRekeyClientKM(s)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmBytes, err := proto.MarshalKeyMethod2(clientKM)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal KEY_METHOD 2: %w", err)
+	}
+	if _, err := tlsConn.Write(cmBytes); err != nil {
+		return nil, nil, fmt.Errorf("write KEY_METHOD 2: %w", err)
+	}
+	// Erase the pre_master copies (struct + marshalled wire buffer) — see
+	// the same pattern in control.Run().
+	clear(clientKM.PreMaster[:])
+	clear(cmBytes)
+	if _, err := control.ReadKeyMethod2(tlsConn, true, false); err != nil {
+		return nil, nil, fmt.Errorf("read server KEY_METHOD 2: %w", err)
+	}
+
+	// 5. Derive new data-channel keys via TLS-EKM on the new TLS session.
+	cs := tlsConn.ConnectionState()
+	mat, err := cs.ExportKeyingMaterial(control.ExportLabel, nil, control.DataKeyMaterialLen)
+	if err != nil {
+		return nil, nil, fmt.Errorf("TLS-EKM: %w", err)
+	}
+	defer clear(mat)
+	keyLen, err := control.AEADKeyLen(s.cipher)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 6. Build the new data slot.
+	slot, err := data.NewSlot(data.SlotConfig{
+		KeyID:   layer.KeyID(),
+		PeerID:  s.peerID,
+		Cipher:  s.cipher,
+		SendKey: mat[0:keyLen],
+		SendIV:  [data.ImplicitIVLen]byte(mat[64 : 64+data.ImplicitIVLen]),
+		RecvKey: mat[128 : 128+keyLen],
+		RecvIV:  [data.ImplicitIVLen]byte(mat[192 : 192+data.ImplicitIVLen]),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("build slot: %w", err)
+	}
+	return tlsConn, slot, nil
 }
 
 // finishTransition ends a rekey. The server installs the new key only after our
@@ -366,15 +423,16 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 //     packets sent before the server is ready be lost.
 //
 // The old slot keeps accepting inbound data for the whole transition window: the
-// server holds on to the old key in the same way. Both steps check the exact
-// slot, since after a key-id wrap-around a later rekey may reuse its key-id.
-func (m *rekeyManager) finishTransition(oldSlot, newSlot *data.Slot) {
+// server holds on to the old key in the same way. The next rekey, once finished,
+// takes over both jobs and cancels ctx. Both steps check the exact slot, since
+// after a key-id wrap-around a later rekey may reuse its key-id.
+func (m *rekeyManager) finishTransition(ctx context.Context, oldSlot, newSlot *data.Slot) {
 	hold := outboundHold(m.s.cfg.Reneg, m.transitionWindow)
-	if !sleepCtx(m.s.ctx, hold) {
+	if !sleepCtx(ctx, hold) {
 		return
 	}
 	m.s.switchOutbound(newSlot)
-	if !sleepCtx(m.s.ctx, m.transitionWindow-hold) {
+	if !sleepCtx(ctx, m.transitionWindow-hold) {
 		return
 	}
 	m.s.slots.RetireIf(oldSlot.KeyID, oldSlot)

@@ -43,41 +43,19 @@ make clean        # also wipe ./pki
 
 ## Benchmarks
 
-`make bench` runs two suites against the same live server, skipping regular
-tests via `-run=^$`:
+`make bench` runs `benchmark_test.go` against the same live server and skips the
+regular tests via `-run=^$`. Raw IPv4+UDP packets go straight into
+`Tunnel().Write` / `Read`, to the in-container `socat` UDP echo on 10.8.0.1:8080
+(no gVisor):
 
-1. **Pure go-openvpn data path** (`test/integration/benchmark_test.go`):
-   raw IPv4+UDP packets pushed directly into `Tunnel().Write` / `Read`,
-   targeting the in-container `socat` UDP echo on 10.8.0.1:8080. No gVisor.
-   - `BenchmarkTunnelUDPEchoRoundtrip/{64,512,1400}B` — synchronous RT.
-   - `BenchmarkTunnelUDPWriteOnly/{64,512,1400}B` — one-way write
-     throughput (drains replies after); isolates the encrypt+transport path.
-
-2. **Full stack through gVisor** (`pkg/netstack/benchmark_test.go`):
-   `Tunnel()` ↔ gVisor TCP/UDP socket ↔ socat echo.
-   - `BenchmarkNetstackTCPEcho/{64,512,1400}B` — lockstep TCP request/reply.
-   - `BenchmarkNetstackTCPStream` — pipelined unidirectional TCP throughput
-     (iperf-like; bandwidth-bound, not latency-bound).
-   - `BenchmarkNetstackUDPEcho/{64,512,1400}B` — UDP via gonet UDP socket;
-     directly comparable to `BenchmarkTunnelUDPEchoRoundtrip` to isolate
-     gVisor's UDP-socket overhead.
+- `BenchmarkTunnelUDPEchoRoundtrip/{64,512,1400}B` — synchronous RT.
+- `BenchmarkTunnelUDPWriteOnly/{64,512,1400}B` — one-way write
+  throughput (drains replies after); isolates the encrypt+transport path.
 
 Override the bench filter or duration:
 
 ```bash
-make bench BENCH=BenchmarkNetstackTCPStream BENCHTIME=5s
-```
-
-Or run a single suite directly:
-
-```bash
-# pure tunnel only
-cd ../.. && go test -tags=integration -bench=. -benchmem \
-    -run=^$ -benchtime=3s -timeout=600s ./test/integration/...
-
-# netstack only
-cd ../../pkg/netstack && go test -tags=integration -bench=. -benchmem \
-    -run=^$ -benchtime=3s -timeout=600s ./...
+make bench BENCH=BenchmarkTunnelUDPEchoRoundtrip BENCHTIME=5s
 ```
 
 The `b.SetBytes` value is the one-way user-payload size, so reported MB/s
@@ -86,9 +64,10 @@ for true on-wire round-trip bytes on the echo benches.
 
 ## What's tested
 
-`make test` runs three go-test invocations: this directory (core library),
-`pkg/netstack/` (userspace TCP/IP stack), and `cmd/openvpn2socks/` (end-to-end
-through the SOCKS5 proxy).
+`make test` runs two go-test invocations: this directory (core library) and
+`cmd/openvpn2socks/` (end-to-end through the SOCKS5 proxy). The second one also
+covers the `pkg/netstack` adapter; the userspace TCP/IP stack behind it is tested
+upstream in go-tun2net.
 
 ### Core library (`test/integration/`)
 
@@ -101,16 +80,14 @@ through the SOCKS5 proxy).
 | `TestRealCipherNegotiation` | NCP: client pins AES-256-GCM / CHACHA20-POLY1305 / AES-128-GCM in turn, server agrees |
 | `TestRealPingGateway` | Full data path: AEAD seal/open round-trip via the actual TUN device + container kernel ICMP responder |
 | `TestRealExitNotify` | `Client.Close()` makes the server log `CC-EEN exit message received by peer` (explicit-exit-notify is reaching the wire) |
+| `TestRealCustomTransport` | Handshake + ICMP data path over a caller-supplied `Config.DialTransport` instead of the built-in dialer |
+| `TestRealDialFailsOverToHealthyEndpoint` | `Config.Endpoints`: `Dial` moves on from a refusing TCP endpoint to the real UDP server |
+| `TestRealDialAllEndpointsDead` | With no live endpoint `Dial` reports every endpoint's failure instead of hanging |
+| `TestRealReconnectFailsOverToNextEndpoint` | The endpoint in use dies; the forced reconnect comes up through the next one |
 | `TestRealRekey` | Three `Client.Rekey()` soft-resets under a ping every 10ms: no ping is lost, and data moves to the new key-id only after the server has used it |
 | `TestRealTCPServerInitiatedRekey` | Three **server-initiated** rekeys over **TCP** (TCP/1198, `reneg-sec 5`) without a lost ping or the server dropping the connection — over TCP any stray control packet on the old key-id is a fatal TLS error |
+| `TestRealTCPBackToBackRekey` | Five `Client.Rekey()` in a row over **TCP** right after the handshake: each one sends the last ACK of the previous key exchange first, without which the server drops the connection |
 | `TestRealTCPRefusedRekey` | OpenVPN 2.7.10+ (TCP/1199) refuses a `Client.Rekey()` right after the handshake: the call ends with its ctx, the session is unharmed, and a later rekey succeeds |
-
-### Userspace netstack adapter (`pkg/netstack/`)
-
-| Test | What it proves |
-|---|---|
-| `TestRealNetstackTCPEcho` | gVisor TCP/IP stack on top of the tunnel: 30-byte TCP echo round-trip to `10.8.0.1:8080` (in-container `socat` echo) |
-| `TestRealNetstackTCPLargeTransfer` | Same path under load: 256 KB blob round-trip exercises window scaling and MTU splitting |
 
 ### SOCKS5 proxy CLI (`cmd/openvpn2socks/`)
 
@@ -124,6 +101,7 @@ docker server, then drives it from an in-process SOCKS5 client.
 | `TestRealSOCKS5AuthSuccess` | `-socks-auth alice:wonderland` accepts the matching credentials and forwards bytes |
 | `TestRealSOCKS5AuthBadCreds` | Same daemon rejects mismatched password during RFC 1929 subnegotiation |
 | `TestRealSOCKS5UDPAssociate` | UDP ASSOCIATE: SOCKS5-wrapped datagram → 10.8.0.1:8080 UDP echo → wrapped reply back |
+| `TestRealReconnectWithIPChangeRefreshesNIC` | A reconnect that brings a different tunnel IP refreshes the gVisor NIC: a freshly dialed UDP socket binds to the new address |
 | `TestRealReconnectUnderLoadKeepsStackUsable` | The session is restarted repeatedly while gVisor is saturating the tunnel; new dials keep working after every reconnect (the reconnect hook must not run on the goroutine inside `Tunnel.Write`) |
 
 ## Server configuration
@@ -131,7 +109,7 @@ docker server, then drives it from an in-process SOCKS5 client.
 Five servers share one Dockerfile (config path selected by `$OVPN_CONFIG`):
 
 `server.conf` — mTLS + tls-crypt-v1 on UDP/1194 (the primary server used by the
-core, netstack and socks5 suites):
+core and socks5 suites):
 
 - AEAD only: `data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM`
 - TLS 1.3 (via `tls-min-version 1.2` default + Go client requesting 1.3)
@@ -154,7 +132,7 @@ by `TestRealTLSAuthKeyDirectionNormal` and, as the mismatch targets, by
 service) with `reneg-sec 5`, so the server itself starts a rekey every few
 seconds. OpenVPN treats every soft TLS error as fatal on TCP but only logs it on
 UDP, so rekey protocol slips show up here and nowhere else. Exercised by
-`TestRealTCPServerInitiatedRekey`.
+`TestRealTCPServerInitiatedRekey` and `TestRealTCPBackToBackRekey`.
 
 `server-tcp-27.conf` — the tls-crypt server on **TCP/1199** (`openvpn-tcp-27`
 service), built on `alpine:3.25` for OpenVPN **2.7.10+**, with `reneg-sec 0` and

@@ -13,6 +13,7 @@
 package reliable
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
@@ -154,7 +155,13 @@ type Layer struct {
 	remoteCond *sync.Cond
 
 	outbound chan OutPacket
-	closed   bool
+	// unwritten counts the packets handed to the writer through outbound that it
+	// has not reported with Written yet. writtenCond signals each change; bound
+	// to l.mu.
+	unwritten   int
+	writtenCond *sync.Cond
+
+	closed bool
 }
 
 type pendingPkt struct {
@@ -190,12 +197,63 @@ func New(cfg Config) *Layer {
 	l.readCond = sync.NewCond(&l.mu)
 	l.queueCond = sync.NewCond(&l.mu)
 	l.remoteCond = sync.NewCond(&l.mu)
+	l.writtenCond = sync.NewCond(&l.mu)
 	return l
 }
 
 // Outbound returns the channel of packets to wrap with tls-crypt and send.
-// The orchestrator drains this channel.
+// The orchestrator drains this channel and calls Written after each packet.
 func (l *Layer) Outbound() <-chan OutPacket { return l.outbound }
+
+// Written reports that the writer is done with one packet from Outbound, whether
+// or not the transport took it. FlushAcks relies on it.
+func (l *Layer) Written() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.unwritten--
+	l.writtenCond.Broadcast()
+}
+
+// FlushAcks sends the pending ACKs without waiting for AckFlushDelay and returns
+// once the writer is done with them and with everything queued before them.
+func (l *Layer) FlushAcks(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.writtenCond.Broadcast()
+	})
+	defer stop()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for {
+		if l.closed {
+			return ErrClosed
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		// Takes up to MaxAcksPerPacket, and nothing while outbound is full.
+		if err := l.emitStandaloneAckLocked(); err != nil {
+			return err
+		}
+		if len(l.pendingAcks) == 0 && l.unwritten == 0 {
+			return nil
+		}
+		l.writtenCond.Wait()
+	}
+}
+
+// pushLocked hands a packet to the writer. It reports false if the outbound
+// channel is full. Caller must hold mu.
+func (l *Layer) pushLocked(out OutPacket) bool {
+	select {
+	case l.outbound <- out:
+		l.unwritten++
+		return true
+	default:
+		return false
+	}
+}
 
 // SetKeyID changes the key-id for subsequent outbound packets (used by rekey).
 func (l *Layer) SetKeyID(k uint8) {
@@ -304,9 +362,7 @@ func (l *Layer) emitLocked(opcode proto.Opcode, msgPID uint32, body []byte) erro
 		SessionID: l.cfg.LocalSessionID,
 		Payload:   payload,
 	}
-	select {
-	case l.outbound <- out:
-	default:
+	if !l.pushLocked(out) {
 		// Outbound channel is full; the packet is still in txQueue and
 		// Tick will retry it. Push the acks back since we didn't emit them.
 		l.pendingAcks = append(acks, l.pendingAcks...)
@@ -336,9 +392,7 @@ func (l *Layer) emitStandaloneAckLocked() error {
 		SessionID: l.cfg.LocalSessionID,
 		Ack:       proto.AckPayload{Acks: acks, RemoteSessionID: l.remoteSessionID},
 	}
-	select {
-	case l.outbound <- out:
-	default:
+	if !l.pushLocked(out) {
 		// Outbound full — restore acks for next tick.
 		l.pendingAcks = append(acks, l.pendingAcks...)
 		for _, a := range acks {
@@ -608,6 +662,7 @@ func (l *Layer) Close() error {
 	l.readCond.Broadcast()
 	l.queueCond.Broadcast()
 	l.remoteCond.Broadcast()
+	l.writtenCond.Broadcast()
 	close(l.outbound)
 	return nil
 }

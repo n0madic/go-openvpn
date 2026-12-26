@@ -14,10 +14,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/n0madic/go-openvpn/internal/control"
@@ -1192,10 +1195,20 @@ func TestRekeySilencesOldControlChannel(t *testing.T) {
 	// Long enough for the pending ACKs of a finished handshake to go out
 	// (reliable.AckFlushDelay) and for a stray packet to show up.
 	const settle = 10 * reliable.AckFlushDelay
-	for i := range 2 {
-		time.Sleep(settle)
+	// The first two come while the last ACK of the previous key exchange is still
+	// pending. The server refuses a SOFT_RESET until it has that ACK, so a rekey
+	// that sends them in the wrong order also needs a retransmit to succeed.
+	for i, pause := range []time.Duration{0, 0, settle} {
+		time.Sleep(pause)
+		start := time.Now()
 		if err := sess.Rekey(ctx); err != nil {
 			t.Fatalf("rekey %d: %v", i, err)
+		}
+		if took := time.Since(start); took >= reliable.InitialRetransmit {
+			t.Errorf("rekey %d took %s: the server refused the first SOFT_RESET", i, took)
+		}
+		if i == 0 {
+			continue
 		}
 		time.Sleep(settle)
 		if stale := rec.stalePackets(); len(stale) > 0 {
@@ -1213,8 +1226,13 @@ type rekeyRecorder struct {
 	// dropSoftResets is how many SOFT_RESETs to lose, as if the server ignored
 	// them.
 	dropSoftResets int
+	// stallAfterTLS loses everything the server sends on a new key-id's control
+	// channel once the client has finished the TLS handshake there.
+	stallAfterTLS bool
 
 	mu          sync.Mutex
+	tlsIn       map[uint8]bool      // key-ids the server has sent TLS records on
+	stalled     map[uint8]bool      // key-ids stallAfterTLS has kicked in on
 	dataIn      map[uint8]bool      // key-ids the server has sent data on
 	dataOut     map[uint8]time.Time // first data packet sent per key-id
 	controlIn   map[uint8]bool      // key-ids the server has sent control packets on
@@ -1225,6 +1243,8 @@ type rekeyRecorder struct {
 func newRekeyRecorder(c transport.PacketConn) *rekeyRecorder {
 	return &rekeyRecorder{
 		PacketConn: c,
+		tlsIn:      make(map[uint8]bool),
+		stalled:    make(map[uint8]bool),
 		dataIn:     map[uint8]bool{0: true},
 		dataOut:    make(map[uint8]time.Time),
 		controlIn:  map[uint8]bool{0: true},
@@ -1232,18 +1252,30 @@ func newRekeyRecorder(c transport.PacketConn) *rekeyRecorder {
 }
 
 func (r *rekeyRecorder) ReadPacket(ctx context.Context) ([]byte, error) {
-	p, err := r.PacketConn.ReadPacket(ctx)
-	if err == nil && len(p) > 0 {
+	for {
+		p, err := r.PacketConn.ReadPacket(ctx)
+		if err != nil || len(p) == 0 {
+			return p, err
+		}
 		opcode, kid := proto.UnpackOpcodeKID(p[0])
 		r.mu.Lock()
-		if opcode.IsData() {
+		drop := false
+		switch {
+		case opcode.IsData():
 			r.dataIn[kid] = true
-		} else {
+		case r.stalled[kid]:
+			drop = true
+		default:
 			r.controlIn[kid] = true
+			if opcode == proto.PControlV1 {
+				r.tlsIn[kid] = true
+			}
 		}
 		r.mu.Unlock()
+		if !drop {
+			return p, nil
+		}
 	}
-	return p, err
 }
 
 func (r *rekeyRecorder) WritePacket(ctx context.Context, p []byte) error {
@@ -1263,6 +1295,8 @@ func (r *rekeyRecorder) WritePacket(ctx context.Context, p []byte) error {
 		drop = true
 	case opcode == proto.PControlV1 && !r.controlIn[kid]:
 		r.tlsTooEarly++
+	case opcode == proto.PControlV1 && kid != 0 && r.tlsIn[kid] && r.stallAfterTLS:
+		r.stalled[kid] = true
 	}
 	r.mu.Unlock()
 	if drop {
@@ -1459,6 +1493,89 @@ func TestRekeyWaitsForSoftResetAck(t *testing.T) {
 	echoCheck(t, sess, []byte("after-rekey"))
 }
 
+// TestRekeyGivesUp verifies that a rekey the server never finishes ends on its
+// own, whatever ctx the caller passes, and that data still flows after it. If the
+// server has not accepted the rekey, the next one works.
+func TestRekeyGivesUp(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		sabotage func(*rekeyRecorder)
+		timeout  time.Duration // of the caller's ctx, 0 = none
+		stage    string        // where the rekey gets stuck
+	}{
+		"SOFT_RESET ignored": {
+			func(r *rekeyRecorder) { r.dropSoftResets = math.MaxInt }, 0, "TLS handshake",
+		},
+		"server silent after TLS": {
+			func(r *rekeyRecorder) { r.stallAfterTLS = true }, 0, "KEY_METHOD 2",
+		},
+		"server silent after TLS, caller deadline": {
+			func(r *rekeyRecorder) { r.stallAfterTLS = true }, 5 * time.Second, "KEY_METHOD 2",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sess, rec := dialRekeyRecorded(ctx, t, serverKeyHold, 0)
+				rec.mu.Lock()
+				tc.sabotage(rec)
+				rec.mu.Unlock()
+
+				rkCtx, limit := context.Background(), 5*time.Minute
+				if tc.timeout > 0 {
+					var rkCancel context.CancelFunc
+					rkCtx, rkCancel = context.WithTimeout(rkCtx, tc.timeout)
+					defer rkCancel()
+					limit = tc.timeout + time.Second
+				}
+				done := make(chan error, 1)
+				go func() { done <- sess.Rekey(rkCtx) }()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), tc.stage) {
+						t.Fatalf("Rekey: got %v, want a timeout in %s", err, tc.stage)
+					}
+				case <-time.After(limit):
+					t.Fatalf("Rekey still running after %s", limit)
+				}
+
+				echoCheck(t, sess, []byte("after-failed-rekey"))
+				if rec.stallAfterTLS {
+					return // the server is on the new key-id and takes no other rekey
+				}
+				rec.mu.Lock()
+				rec.dropSoftResets = 0
+				rec.mu.Unlock()
+				if err := sess.Rekey(ctx); err != nil {
+					t.Fatalf("next Rekey: %v", err)
+				}
+				echoCheck(t, sess, []byte("after-rekey"))
+			})
+		})
+	}
+}
+
+// TestRekeyServerKeepsOldKey verifies that data on the old key is accepted for
+// as long as a server may send it. That is min(hand-window, reneg-sec/2) after
+// the rekey, and hand-window is a server setting the client does not learn.
+func TestRekeyServerKeepsOldKey(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const handWindow = 5 * time.Minute
+		sess, _ := dialRekeyRecorded(ctx, t, handWindow, 0)
+		if err := sess.Rekey(ctx); err != nil {
+			t.Fatalf("Rekey: %v", err)
+		}
+		for start := time.Now(); time.Since(start) < handWindow+time.Minute; time.Sleep(10 * time.Second) {
+			echoCheck(t, sess, fmt.Appendf(nil, "%s after the rekey", time.Since(start)))
+		}
+	})
+}
+
 func echoCheck(t *testing.T, sess *session.Session, payload []byte) {
 	t.Helper()
 	if _, err := sess.Write(payload); err != nil {
@@ -1502,6 +1619,7 @@ func runRekeyAwareServer(
 	type serverState struct {
 		mu          sync.Mutex
 		layers      map[uint8]*reliable.Layer
+		newestLayer *reliable.Layer // of the last key exchange, finished or not
 		slots       map[uint8]*data.Slot
 		active      uint8 // key-id used for sending
 		newest      uint8 // key-id of the last finished key exchange
@@ -1535,6 +1653,7 @@ func runRekeyAwareServer(
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		state.layers[kid] = l
+		state.newestLayer = l
 	}
 	// installSlot takes the key of a rekey into use the way OpenVPN does (ssl.c):
 	// data on it is accepted only once the client has ACKed the whole handshake
@@ -1562,6 +1681,13 @@ func runRekeyAwareServer(
 	softReset := func() bool {
 		state.mu.Lock()
 		defer state.mu.Unlock()
+		// OpenVPN acts on the client's last ACK before it reads the next packet,
+		// installSlot only polls for it. Give it time to notice.
+		for state.negotiating && state.newestLayer.QueueLen() == 0 && pumpCtx.Err() == nil {
+			state.mu.Unlock()
+			time.Sleep(time.Millisecond)
+			state.mu.Lock()
+		}
 		if state.negotiating {
 			return false
 		}

@@ -111,3 +111,32 @@ func TestRealTCPRefusedRekey(t *testing.T) {
 	time.Sleep(time.Second)
 	pings.checkNoLoss()
 }
+
+// TestRealTCPBackToBackRekey verifies that a rekey may follow a key exchange at
+// once. The server accepts a SOFT_RESET only after it has the last ACK of the
+// previous exchange. If the ACK comes later or not at all, the SOFT_RESET is an
+// "out of sync" error, and over TCP the server drops the client for it.
+func TestRealTCPBackToBackRekey(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cli, err := openvpn.Dial(ctx, &openvpn.Config{
+		Network:    "tcp",
+		RemoteAddr: tcpServerAddr,
+		TLSConfig:  loadTLSConfig(t),
+		TLSCryptV1: loadTLSCrypt(t),
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	pings := startPings(t, cli.Tunnel(), cli.PushedOptions())
+
+	for i := range 5 {
+		if err := cli.Rekey(ctx); err != nil {
+			t.Fatalf("rekey %d: %v", i, err)
+		}
+	}
+	time.Sleep(time.Second)
+	pings.checkNoLoss()
+}

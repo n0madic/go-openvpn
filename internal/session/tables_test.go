@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -97,6 +98,24 @@ func exhaust(t *testing.T, s *data.Slot) {
 	(*atomic.Uint32)(unsafe.Pointer(f.UnsafeAddr())).Store(data.PacketIDRekeyThreshold)
 	if _, err := s.Seal([]byte{1}); !errors.Is(err, data.ErrPacketIDExhausted) {
 		t.Fatalf("Seal on an exhausted slot: %v", err)
+	}
+}
+
+// TestSlotTableKeepsTwoGenerations verifies that a new slot pushes out all but the
+// one before it, also across a key-id wrap-around.
+func TestSlotTableKeepsTwoGenerations(t *testing.T) {
+	t.Parallel()
+	tbl := newSlotTable()
+	previous := testSlot(t, 0)
+	tbl.Install(previous, true)
+	for range 20 {
+		next := testSlot(t, nextKeyID(previous.KeyID))
+		tbl.Install(next, false)
+		if len(tbl.byKID) != 2 || tbl.Get(previous.KeyID) != previous || tbl.Get(next.KeyID) != next {
+			t.Fatalf("kid %d installed after %d: table is %v", next.KeyID, previous.KeyID, tbl.byKID)
+		}
+		tbl.Activate(next)
+		previous = next
 	}
 }
 
@@ -193,7 +212,7 @@ func TestFinishTransition(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		newRekeyManager(s, 50*time.Millisecond).finishTransition(old, next)
+		newRekeyManager(s, 50*time.Millisecond).finishTransition(ctx, old, next)
 	}()
 	for finished := false; !finished; {
 		select {
@@ -208,4 +227,32 @@ func TestFinishTransition(t *testing.T) {
 	if s.slots.Active() != next || s.slots.Get(0) != nil {
 		t.Fatal("transition did not end on the new slot alone")
 	}
+}
+
+// TestStartTransitionReplacesPrevious verifies that the transition of a rekey ends
+// with the next rekey and doesn't sit out its window.
+func TestStartTransitionReplacesPrevious(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := &Session{ctx: t.Context(), log: slog.New(slog.DiscardHandler), slots: newSlotTable()}
+		m := newRekeyManager(s, 0)
+		s0, s1, s2 := testSlot(t, 0), testSlot(t, 1), testSlot(t, 2)
+		s.slots.Install(s0, true)
+		s.slots.Install(s1, false)
+		m.startTransition(s0, s1)
+		s.slots.Install(s2, false)
+		m.startTransition(s1, s2)
+
+		// Put s0 back: a transition that is still running would drop it.
+		s.slots.mu.Lock()
+		s.slots.byKID[0] = s0
+		s.slots.mu.Unlock()
+		time.Sleep(2 * defaultTransitionWindow)
+		if s.slots.Get(0) != s0 {
+			t.Error("the first transition was still running after the next rekey")
+		}
+		if s.slots.Get(1) != nil || s.slots.Active() != s2 {
+			t.Error("the second transition did not finish")
+		}
+	})
 }

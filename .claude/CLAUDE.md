@@ -53,7 +53,7 @@ make clean                 # also wipe ./pki
    tls-crypt on TCP/1198 with `reneg-sec 5` for server-initiated rekey —
    OpenVPN's soft TLS errors are fatal on TCP but only logged on UDP — and
    OpenVPN 2.7.x on TCP/1199, which refuses early client rekeys)
-2. `cmd/openvpn2socks/` (SOCKS5 daemon, 5 e2e tests) — also the end-to-end
+2. `cmd/openvpn2socks/` (SOCKS5 daemon e2e tests) — also the end-to-end
    coverage of the pkg/netstack adapter over go-tun2net (the userspace TCP/IP
    stack itself is tested upstream in go-tun2net).
 
@@ -255,6 +255,9 @@ internal/session         Orchestrator. Goroutines per active session
    2.7.10+ ignores a `SOFT_RESET` for `min(hand-window, reneg-sec/2)` (60s by
    default) after the previous key exchange; a TLS Hello on the new key-id is
    then "key IDs out of sync", which drops the client on TCP.
+   `crypto/tls` watches ctx during its handshake only, so run every key exchange
+   through `control.RunBound`; otherwise a server that goes silent after TLS
+   blocks it forever.
 5b. **After a rekey nothing may be sent on the old key-id's control channel.**
    A soft reset moves the server's primary key at once, and it answers any
    later control packet on the old key-id with "local/remote key IDs out of
@@ -262,9 +265,14 @@ internal/session         Orchestrator. Goroutines per active session
    the client on every rekey (issue #14). The trap is `tls.Conn.Close`: it
    writes a `close_notify`. So `PerformSoftReset` retires the old
    `reliable.Layer` **before** `installTLSConn` closes the previous conn. The
-   transition window applies to the old *data* slot only. Related:
+   transition window applies to the old *data* slot only: 1h, because the server
+   may send on the old key for its whole `hand-window`, which we don't learn; the
+   next finished rekey drops the slot earlier. Related:
    `rekeyWatch` restarts the `Reneg` timer on every key exchange, including
    server-initiated ones, because of the refusal described in point 5.
+   The mirror image: our last ACK on the old key-id must be on the wire **before**
+   our `SOFT_RESET` (`reliable.Layer.FlushAcks`). Without that ACK the server
+   refuses the reset with the same error.
 5c. **After a rekey outbound data stays on the old key for a while.** The server
    installs the new key only after our last handshake ACK (or later, with
    deferred auth) and drops data on it until then ("Key [N] not initialized

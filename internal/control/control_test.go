@@ -303,6 +303,53 @@ func TestRunRejectsAuthFailed(t *testing.T) {
 	wg.Wait()
 }
 
+// TestRunHonoursCtxAfterTLS verifies that ctx also ends a handshake whose server
+// goes silent after TLS. crypto/tls itself stops watching ctx at that point.
+func TestRunHonoursCtxAfterTLS(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	var staticKey [tlscrypt.StaticKeyLen]byte
+	_, _ = rand.Read(staticKey[:])
+	clientWrap, _ := tlscrypt.New(staticKey, tlscrypt.DirectionInverse)
+	serverWrap, _ := tlscrypt.New(staticKey, tlscrypt.DirectionNormal)
+
+	cTr, sTr := transport.MemoryPair()
+	clientLayer := reliable.New(reliable.Config{LocalSessionID: 1})
+	serverLayer := reliable.New(reliable.Config{LocalSessionID: 2})
+	(&pumper{layer: clientLayer, tr: cTr, wrap: clientWrap}).run(ctx, t)
+	(&pumper{layer: serverLayer, tr: sTr, wrap: serverWrap}).run(ctx, t)
+
+	cert, pool := genSelfSignedCert(t)
+	hsCtx, abort := context.WithCancel(ctx)
+	go func() {
+		_ = serverLayer.SendHardReset(proto.PControlHardResetServerV2)
+		conn := tls.Server(reliable.NewAdapter(serverLayer, sTr.LocalAddr(), sTr.RemoteAddr()),
+			&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+		if _, err := control.ReadKeyMethod2(conn, false, false); err != nil {
+			t.Errorf("server: %v", err)
+		}
+		abort() // the client is waiting for our KEY_METHOD 2 now
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := control.Run(hsCtx, clientLayer, cTr.LocalAddr(), cTr.RemoteAddr(), control.Config{
+			TLSConfig: &tls.Config{ServerName: "localhost", RootCAs: pool, MinVersion: tls.VersionTLS13},
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run ignored its ctx")
+	}
+}
+
 // --- Helpers ---
 
 // runServerSim implements just enough of the OpenVPN server protocol to drive

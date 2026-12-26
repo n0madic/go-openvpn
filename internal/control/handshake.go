@@ -68,12 +68,48 @@ type Result struct {
 	ServerKM2   proto.KeyMethod2 // diagnostic
 }
 
+// RunBound runs a key exchange over layer and aborts it when ctx is done.
+// crypto/tls watches ctx only during its own handshake. The reads and writes
+// after that block in the layer, and closing the layer is what ends them.
+//
+// If ctx ran out, the layer is closed and the error wraps the cause of that, even
+// if the exchange itself had just finished.
+func RunBound(ctx context.Context, layer *reliable.Layer, exchange func() error) error {
+	stop := context.AfterFunc(ctx, func() { _ = layer.Close() })
+	err := exchange()
+	if stop() {
+		return err
+	}
+	cause := context.Cause(ctx)
+	switch {
+	case err == nil:
+		return cause
+	case errors.Is(err, cause):
+		return err
+	default:
+		return fmt.Errorf("%w: %w", cause, err)
+	}
+}
+
 // Run executes the full client-side OpenVPN 2.6+ handshake. layer must
-// already be running (pumper attached) so packets actually flow.
+// already be running (pumper attached) so packets actually flow. When ctx is done
+// before the handshake is, layer is closed.
 //
 // On success the returned TLSConn is open and ready for soft-reset
 // renegotiation later in the session's lifetime; the caller owns its Close.
 func Run(ctx context.Context, layer *reliable.Layer, localAddr, remoteAddr net.Addr, cfg Config) (*Result, error) {
+	var res *Result
+	err := RunBound(ctx, layer, func() (err error) {
+		res, err = run(ctx, layer, localAddr, remoteAddr, cfg)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func run(ctx context.Context, layer *reliable.Layer, localAddr, remoteAddr net.Addr, cfg Config) (*Result, error) {
 	if cfg.TLSConfig == nil {
 		return nil, errors.New("control: TLSConfig required")
 	}

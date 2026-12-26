@@ -90,7 +90,8 @@ type Config struct {
 	// much wall time (mirrors OpenVPN's --reneg-sec; default 0 = disabled).
 	Reneg time.Duration
 	// TransitionWindow controls how long the previous-generation slot
-	// remains valid after a rekey. Default 60s.
+	// remains valid after a rekey, unless the next rekey ends that earlier.
+	// Default 1h, see defaultTransitionWindow.
 	TransitionWindow time.Duration
 	IngressBuffer    int // user-side ingress chan capacity; default 256
 
@@ -305,9 +306,6 @@ func DialWithTransport(ctx context.Context, cfg Config, tr transport.PacketConn)
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
-	}
-	if cfg.TransitionWindow <= 0 {
-		cfg.TransitionWindow = 60 * time.Second
 	}
 
 	var sidBytes [8]byte
@@ -1235,7 +1233,7 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 	}
 	if layer == nil {
 		// Server-initiated rekey: a P_CONTROL_SOFT_RESET_V1 arrives on a
-		// key-id we have not yet created. PerformSoftReset installs the
+		// key-id we have not yet created. AnswerSoftReset installs the
 		// layer for nextKeyID(newest) and sends our own SOFT_RESET; the
 		// server then retransmits its SOFT_RESET (reliable layer's
 		// 1s..16s exponential backoff) and the second copy reaches the
@@ -1250,15 +1248,13 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 				// session's ctx and shutdown()'s final workers.Wait accounts
 				// for it. That wait happens AFTER the retire-all-layers loop,
 				// so it does not by itself stop a racing Close from missing a
-				// layer installed after that loop; PerformSoftReset closes
+				// layer installed after that loop; AnswerSoftReset closes
 				// that gap itself by retiring its new layer when
 				// startLayerPumps is rejected (workers.Shutdown runs before
 				// the retire loop). If Go returns false, shutdown already
 				// began — skip.
 				started := s.workers.Go("serverRekey", func(ctx context.Context) {
-					rkCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-					defer cancel()
-					if err := s.rekeyMgr.PerformSoftReset(rkCtx); err != nil &&
+					if err := s.rekeyMgr.AnswerSoftReset(ctx); err != nil &&
 						!errors.Is(err, ErrRekeyInProgress) {
 						s.log.Error("server-initiated rekey failed",
 							"err", err, "server_kid", kid)
@@ -1327,44 +1323,52 @@ func (s *Session) writeLoop(layer *reliable.Layer) {
 			if !ok {
 				return
 			}
-			var body []byte
-			var err error
-			if out.IsAck() {
-				body, err = proto.MarshalAckPayload(out.Ack)
-			} else {
-				body, err = proto.MarshalControlPayload(out.Payload)
-			}
-			if err != nil {
-				s.log.Warn("marshal outbound", "err", err)
-				continue
-			}
-			opcodeKID := proto.PackOpcodeKID(out.Opcode, out.KeyID)
-			wrapped := s.wrapper.Wrap(opcodeKID, out.SessionID, body)
-			if err := s.transport.WritePacket(s.ctx, wrapped); err != nil {
-				s.statsOutboundErr.Add(1)
-				s.lastOutboundErrNs.Store(time.Now().UnixNano())
-				if errors.Is(err, context.Canceled) || errors.Is(err, transport.ErrClosed) {
-					// Session tearing down — exit the loop.
-					return
-				}
-				// Transient transport error (e.g. ENOBUFS after the
-				// transport's own backoff gave up). Do NOT kill the control
-				// channel: the reliable layer keeps this packet in its
-				// retransmit queue, so tickLoop re-emits it on the next
-				// timer. Returning here would silently mute the layer's
-				// control channel until the ~80s retransmit-exhaustion path
-				// finally noticed — the same failure the keepalive loop's
-				// continue-on-error guards against.
-				s.log.Warn("transport WritePacket failed (control), continuing",
-					"err", err,
-					"opcode", out.Opcode,
-					"kid", out.KeyID,
-					"outbound_err_total", s.statsOutboundErr.Load(),
-				)
-				continue
+			open := s.writeControl(out)
+			layer.Written()
+			if !open {
+				return
 			}
 		}
 	}
+}
+
+// writeControl wraps and sends one control packet. It reports false when the
+// session is tearing down.
+func (s *Session) writeControl(out reliable.OutPacket) bool {
+	var body []byte
+	var err error
+	if out.IsAck() {
+		body, err = proto.MarshalAckPayload(out.Ack)
+	} else {
+		body, err = proto.MarshalControlPayload(out.Payload)
+	}
+	if err != nil {
+		s.log.Warn("marshal outbound", "err", err)
+		return true
+	}
+	opcodeKID := proto.PackOpcodeKID(out.Opcode, out.KeyID)
+	wrapped := s.wrapper.Wrap(opcodeKID, out.SessionID, body)
+	if err := s.transport.WritePacket(s.ctx, wrapped); err != nil {
+		s.statsOutboundErr.Add(1)
+		s.lastOutboundErrNs.Store(time.Now().UnixNano())
+		if errors.Is(err, context.Canceled) || errors.Is(err, transport.ErrClosed) {
+			return false
+		}
+		// Transient transport error (e.g. ENOBUFS after the transport's own
+		// backoff gave up). Do NOT kill the control channel: the reliable layer
+		// keeps this packet in its retransmit queue, so tickLoop re-emits it on
+		// the next timer. Ending writeLoop here would silently mute the layer's
+		// control channel until the ~80s retransmit-exhaustion path finally
+		// noticed — the same failure the keepalive loop's continue-on-error
+		// guards against.
+		s.log.Warn("transport WritePacket failed (control), continuing",
+			"err", err,
+			"opcode", out.Opcode,
+			"kid", out.KeyID,
+			"outbound_err_total", s.statsOutboundErr.Load(),
+		)
+	}
+	return true
 }
 
 func (s *Session) tickLoop(layer *reliable.Layer) {

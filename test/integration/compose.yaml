@@ -2,7 +2,7 @@
 #
 # Five openvpn servers share the same Dockerfile, all on OpenVPN 2.6 but the last:
 #   - openvpn         — mTLS + tls-crypt v1 on UDP/1194 (the primary server
-#                       used by the core, netstack and socks5 suites)
+#                       used by the core and socks5 suites)
 #   - openvpn-tlsauth — mTLS + tls-auth (HMAC-only) on UDP/1196, server
 #                       key-direction 0 (exercises the tls-auth control
 #                       channel; the standard client uses 1 / Inverse)
