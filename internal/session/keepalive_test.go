@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"testing"
@@ -712,6 +713,76 @@ func TestDataActivityWatchSurvivesIdle(t *testing.T) {
 		t.Fatalf("session closed during idle period: %v", err)
 	case <-time.After(1500 * time.Millisecond):
 		// Expected: watchdog stays quiet, Read keeps blocking.
+	}
+}
+
+// TestDataActivityWatchKeepsHealthySession verifies that traffic nobody answers
+// does not cost a healthy session its life unless replies are really overdue.
+func TestDataActivityWatchKeepsHealthySession(t *testing.T) {
+	t.Parallel()
+	const threshold = 400 * time.Millisecond
+	// UDP to port 514 (syslog): never answered by design.
+	syslog := make([]byte, 28, 32)
+	syslog[0], syslog[9], syslog[16] = 0x45, 17, 192
+	binary.BigEndian.PutUint16(syslog[22:], 514)
+	syslog = append(syslog, "test"...)
+
+	for name, send := range map[string]func(t *testing.T, sess *session.Session){
+		"one unanswered packet after a quiet period": func(t *testing.T, sess *session.Session) {
+			time.Sleep(2 * threshold)
+			if _, err := sess.Write([]byte("test-user-data")); err != nil {
+				t.Errorf("Write: %v", err)
+			}
+		},
+		"one-way UDP": func(t *testing.T, sess *session.Session) {
+			for range 30 {
+				if _, err := sess.Write(syslog); err != nil {
+					t.Errorf("Write: %v", err)
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			var staticKey [tlscrypt.StaticKeyLen]byte
+			_, _ = rand.Read(staticKey[:])
+			serverWrap, _ := tlscrypt.New(staticKey, tlscrypt.DirectionNormal)
+			cert, pool := genSelfSignedCert(t)
+			cTr, sTr := transport.MemoryPair()
+			ks := newKeepaliveServer()
+			ks.pingInterval = 1
+			ks.pingRestart = 60
+			ks.echoData = false
+			srvDone := make(chan error, 1)
+			go func() { srvDone <- ks.run(ctx, sTr, serverWrap, cert, 23, "AES-256-GCM", t) }()
+
+			sess, err := session.DialWithTransport(ctx, session.Config{
+				Network:    "memory",
+				RemoteAddr: "memB",
+				TLSConfig: &tls.Config{
+					ServerName: "localhost", RootCAs: pool, MinVersion: tls.VersionTLS13,
+				},
+				TLSCryptV1:                 staticKey[:],
+				Ciphers:                    []string{"AES-256-GCM"},
+				DataActivityWarmup:         threshold / 2,
+				DataActivityStuckThreshold: threshold,
+			}, cTr)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer func() { _ = sess.Close() }()
+
+			send(t, sess)
+			time.Sleep(2 * threshold)
+			if err := sess.CloseErr(); err != nil {
+				t.Fatalf("healthy session was closed: %v", err)
+			}
+		})
 	}
 }
 

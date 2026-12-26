@@ -4,7 +4,9 @@ package session
 
 import (
 	"context"
+	"encoding/binary"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/n0madic/go-openvpn/internal/data"
@@ -31,12 +33,11 @@ const (
 	// burst of post-handshake traffic.
 	dataActivityWarmup = 60 * time.Second
 
-	// dataActivityStuckThreshold is the maximum allowed gap between
-	// "user sent something" and "got real data back". When the user is
-	// actively sending traffic (lastUserOutbound recent) but no non-PING
-	// inbound has arrived for at least this long, we conclude the data
-	// path is stuck and trigger a reconnect — pingRestartWatch alone
-	// misses this because server-side PINGs keep lastInbound fresh.
+	// dataActivityStuckThreshold is how long packets that call for a reply
+	// may go without one, while the user keeps sending them, before we
+	// conclude the data path is stuck and trigger a reconnect.
+	// pingRestartWatch alone misses this because server-side PINGs keep
+	// lastInbound fresh.
 	dataActivityStuckThreshold = 60 * time.Second
 
 	// dataActivityWarmupFast / dataActivityStuckThresholdFast /
@@ -290,10 +291,9 @@ func (s *Session) statsLogger(ctx context.Context) {
 // never fires, AutoReconnect never kicks in, and the user has to restart
 // the process manually.
 //
-// This watch fires when the user is actively sending traffic but no
-// real (non-PING) inbound packet has arrived for the active threshold.
-// The "user actively sending" guard prevents spurious restarts during
-// idle periods (no outbound → no expectation of inbound).
+// This watch fires when packets that call for a reply have gone without any
+// for the active threshold and the user is still sending them. See replyWait
+// for the rule and callsForReply for what counts.
 //
 // Adaptive thresholds: for the first DataActivityFastWindow after
 // session-up we use the tighter fast warmup / threshold pair; after
@@ -351,6 +351,7 @@ func (s *Session) dataActivityWatch(ctx context.Context) {
 		period = dataActivityCheckPeriod
 	}
 	start := time.Now()
+	s.stallThreshold.Store(int64(thresholdFast))
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 	for {
@@ -365,21 +366,18 @@ func (s *Session) dataActivityWatch(ctx context.Context) {
 				warmup, threshold = warmupFast, thresholdFast
 				phase = "fast"
 			}
+			s.stallThreshold.Store(int64(threshold))
 			if age < warmup {
 				continue
 			}
-			decision := decideActivityStall(now, age, threshold,
-				s.lastUserOutbound.Load(), s.lastDataInbound.Load(),
-				s.lastUserOutboundTCP.Load(), s.lastDataInboundTCP.Load(),
-				s.lastUserOutboundUDP.Load(), s.lastDataInboundUDP.Load(),
-			)
+			decision := s.activityStall(now, threshold)
 			if decision.reason == "" {
 				continue
 			}
-			s.log.Warn("data-activity watch: user sending but no inbound data; forcing reconnect",
+			s.log.Warn("data-activity watch: user sending but no reply; forcing reconnect",
 				"signal", decision.reason,
+				"unanswered_for", decision.unanswered,
 				"since_outbound", decision.sinceOut,
-				"since_inbound", decision.sinceIn,
 				"threshold", threshold,
 				"phase", phase,
 				"age", age,
@@ -400,14 +398,16 @@ func (s *Session) dataActivityWatch(ctx context.Context) {
 // the watchdog doesn't pull a cross-module dependency on netstack just
 // to recognise TCP/UDP.
 const (
-	l4ProtoTCP uint8 = 6
-	l4ProtoUDP uint8 = 17
+	l4ProtoICMP   uint8 = 1
+	l4ProtoTCP    uint8 = 6
+	l4ProtoUDP    uint8 = 17
+	l4ProtoICMPv6 uint8 = 58
 )
 
 // sniffL4 returns the IPv4/IPv6 L4 protocol number from a plaintext IP
 // datagram, or 0 for "unknown / not-bucketable" (ICMP, fragments,
 // IPv6 extension chains we don't walk, malformed). Used by
-// handleDataIn / WriteCtx to feed the per-L4 liveness timestamps.
+// noteDataInbound / noteUserOutbound to feed the per-L4 liveness timestamps.
 // Same parser as pkg/netstack — keeping a single-line implementation
 // here is cheaper than threading a helper across module boundaries.
 func sniffL4(pkt []byte) uint8 {
@@ -436,86 +436,141 @@ func sniffL4(pkt []byte) uint8 {
 	return 0
 }
 
-// activityStallDecision is the verdict from decideActivityStall. A
-// non-empty reason indicates the watchdog should fire; the timestamps
-// are surfaced in the log line for diagnostics. Encoded as a struct
-// rather than (reason, sinceOut, sinceIn) returns so callers and the
-// test table stay readable.
-type activityStallDecision struct {
-	reason   string // "" = healthy; "aggregate" / "tcp" / "udp" = fire
-	sinceOut time.Duration
-	sinceIn  time.Duration
+// callsForReply reports whether the other end has to answer pkt, so that silence
+// means something. When in doubt it does, except for UDP: most of it may well be
+// one-way (syslog, metrics, media), so only DNS queries count there.
+func callsForReply(pkt []byte) bool {
+	l4 := sniffL4(pkt)
+	if len(pkt) < 20 || pkt[0]>>4 != 4 && pkt[0]>>4 != 6 {
+		return true // not IP
+	}
+	// payload stays nil for a later IPv4 fragment: it has no L4 header.
+	var payload []byte
+	if pkt[0]>>4 == 4 {
+		if pkt[16] >= 224 {
+			return false // multicast (IGMP, mDNS, ...) or broadcast
+		}
+		hdrLen := int(pkt[0]&0x0f) * 4
+		if fragOffset := binary.BigEndian.Uint16(pkt[6:]) & 0x1fff; fragOffset == 0 && len(pkt) > hdrLen {
+			payload = pkt[hdrLen:]
+		}
+	} else if len(pkt) >= 40 {
+		if pkt[24] == 0xff {
+			return false // multicast (neighbour discovery, MLD, mDNS, ...)
+		}
+		payload = pkt[40:]
+	}
+	switch l4 {
+	case l4ProtoTCP:
+		if len(payload) < 20 {
+			return true
+		}
+		const fin, syn, rst = 0x01, 0x02, 0x04
+		flags, hdrLen := payload[13], int(payload[12]>>4)*4
+		// A bare ACK, usually the last packet of a conversation, gets no answer.
+		// A TCP keepalive probe does, but looks the same.
+		return flags&rst == 0 && (flags&(fin|syn) != 0 || len(payload) > hdrLen)
+	case l4ProtoUDP:
+		const dnsPort = 53
+		return len(payload) >= 4 && binary.BigEndian.Uint16(payload[2:]) == dnsPort
+	case l4ProtoICMP:
+		const echoRequest = 8
+		return len(payload) > 0 && payload[0] == echoRequest
+	case l4ProtoICMPv6:
+		const echoRequest = 128
+		return len(payload) > 0 && payload[0] == echoRequest
+	}
+	return true
 }
 
-// decideActivityStall is the pure decision core of dataActivityWatch.
-// It returns a non-empty reason when the user is actively sending
-// (within `threshold`) but the matching direction of inbound traffic
-// has been silent for at least `threshold`. Per-L4 signals (TCP, UDP)
-// fire BEFORE the aggregate so the trigger log records the most
-// specific cause — that's the difference between "the tunnel is dead"
-// (aggregate) and "TCP is dead while UDP DNS still works" (tcp).
-//
-// `age` is the watch's own elapsed time since session-up; it's used
-// as the inbound floor when the per-L4 inbound has never been
-// observed (otherwise a session that started with zero TCP would
-// never accumulate `sinceIn >= threshold` since both timestamps stay
-// at zero). The aggregate channel intentionally does NOT use that
-// floor — historically dataActivityWatch required both sides to be
-// observed at least once, and we keep that semantic to avoid
-// regressing the existing test suite.
-func decideActivityStall(now time.Time, age, threshold time.Duration,
-	lastOutNs, lastInNs,
-	lastTCPOutNs, lastTCPInNs,
-	lastUDPOutNs, lastUDPInNs int64,
-) activityStallDecision {
-	// Per-L4 first — most specific reason wins so the log line
-	// tells the operator exactly which family is wedged.
-	if d := checkStallWithFloor(now, age, threshold, lastTCPOutNs, lastTCPInNs); d.reason != "" {
-		d.reason = "tcp"
-		return d
+// replyWait tracks how long outbound packets that call for a reply have gone
+// without one. The wait starts with the first such packet after the last inbound
+// one, so neither a quiet period nor packets nobody has to answer add to it.
+// lastIn is the time of that inbound packet; all times are UnixNano.
+type replyWait struct {
+	first atomic.Int64 // start of the wait; valid while last > lastIn
+	last  atomic.Int64 // latest packet that calls for a reply
+}
+
+// sent records such a packet. A pause of at least maxPause starts a new wait:
+// what was sent before it has been given up on.
+func (w *replyWait) sent(at, lastIn int64, maxPause time.Duration) {
+	if last := w.last.Load(); last <= lastIn || at-last >= int64(maxPause) {
+		w.first.Store(at)
 	}
-	if d := checkStallWithFloor(now, age, threshold, lastUDPOutNs, lastUDPInNs); d.reason != "" {
-		d.reason = "udp"
-		return d
+	// After first: overdue reads them the other way round, so it never pairs
+	// the start of an old wait with a new packet.
+	w.last.Store(at)
+}
+
+// overdue reports whether the wait has reached threshold while the user is still
+// trying, i.e. sent the last packet less than half the threshold ago. That
+// leaves room for TCP retransmits, whose intervals double.
+func (w *replyWait) overdue(now, lastIn int64, threshold time.Duration) (unanswered, sinceOut time.Duration, ok bool) {
+	last := w.last.Load()
+	unanswered, sinceOut = time.Duration(now-w.first.Load()), time.Duration(now-last)
+	return unanswered, sinceOut, last > lastIn && unanswered >= threshold && sinceOut < threshold/2
+}
+
+// noteUserOutbound feeds the liveness timestamps with a packet the user sent at
+// the given time. Keepalive PINGs bypass it.
+func (s *Session) noteUserOutbound(pkt []byte, at time.Time) {
+	nowNs := at.UnixNano()
+	s.lastUserOutbound.Store(nowNs)
+	if !callsForReply(pkt) {
+		return
 	}
-	// Aggregate fallback. Both sides must have been observed at
-	// least once — preserving the behaviour the existing
-	// test suite expects.
-	if lastOutNs > 0 && lastInNs > 0 {
-		sinceOut := now.Sub(time.Unix(0, lastOutNs))
-		sinceIn := now.Sub(time.Unix(0, lastInNs))
-		if sinceOut < threshold && sinceIn >= threshold {
-			return activityStallDecision{reason: "aggregate", sinceOut: sinceOut, sinceIn: sinceIn}
+	maxPause := time.Duration(s.stallThreshold.Load())
+	s.waitAny.sent(nowNs, s.lastDataInbound.Load(), maxPause)
+	switch sniffL4(pkt) {
+	case l4ProtoTCP:
+		s.waitTCP.sent(nowNs, s.lastDataInboundTCP.Load(), maxPause)
+	case l4ProtoUDP:
+		s.waitUDP.sent(nowNs, s.lastDataInboundUDP.Load(), maxPause)
+	}
+}
+
+// noteDataInbound feeds the liveness timestamps with a decrypted non-PING
+// packet. The per-L4 ones catch what the aggregate misses: a steady trickle of
+// UDP (DNS replies, QUIC keepalives) keeps it fresh while TCP is completely
+// dead. Packets of unknown L4 feed the aggregate only.
+func (s *Session) noteDataInbound(pkt []byte, at time.Time) {
+	nowNs := at.UnixNano()
+	s.lastDataInbound.Store(nowNs)
+	switch sniffL4(pkt) {
+	case l4ProtoTCP:
+		s.lastDataInboundTCP.Store(nowNs)
+	case l4ProtoUDP:
+		s.lastDataInboundUDP.Store(nowNs)
+	}
+}
+
+// activityStallDecision is the verdict from activityStall. A non-empty reason
+// means the watchdog should fire; the durations are for the log line.
+type activityStallDecision struct {
+	reason     string // "" = healthy; "tcp" / "udp" / "aggregate" = fire
+	unanswered time.Duration
+	sinceOut   time.Duration
+}
+
+// activityStall is the decision core of dataActivityWatch. The per-L4 signals go
+// before the aggregate so the log records the most specific cause: "TCP is dead
+// while DNS still works" (tcp) rather than "the tunnel is dead" (aggregate).
+func (s *Session) activityStall(now time.Time, threshold time.Duration) activityStallDecision {
+	for _, sig := range []struct {
+		reason string
+		wait   *replyWait
+		lastIn *atomic.Int64
+	}{
+		{"tcp", &s.waitTCP, &s.lastDataInboundTCP},
+		{"udp", &s.waitUDP, &s.lastDataInboundUDP},
+		{"aggregate", &s.waitAny, &s.lastDataInbound},
+	} {
+		if unanswered, sinceOut, ok := sig.wait.overdue(now.UnixNano(), sig.lastIn.Load(), threshold); ok {
+			return activityStallDecision{reason: sig.reason, unanswered: unanswered, sinceOut: sinceOut}
 		}
 	}
 	return activityStallDecision{}
-}
-
-// checkStallWithFloor runs the per-L4 decision: returns a non-empty
-// reason ("matched", to be relabelled by the caller) when the user is
-// actively sending on this L4 and the matching inbound has been
-// silent for at least `threshold`. When lastInNs is 0 (never received
-// on this L4), we use `age` as the floor — a session that's been up
-// for `threshold` while sending TCP without a single TCP reply IS
-// stuck, and pretending otherwise lets the wedge persist forever.
-func checkStallWithFloor(now time.Time, age, threshold time.Duration, lastOutNs, lastInNs int64) activityStallDecision {
-	if lastOutNs == 0 {
-		return activityStallDecision{}
-	}
-	sinceOut := now.Sub(time.Unix(0, lastOutNs))
-	if sinceOut >= threshold {
-		return activityStallDecision{}
-	}
-	var sinceIn time.Duration
-	if lastInNs > 0 {
-		sinceIn = now.Sub(time.Unix(0, lastInNs))
-	} else {
-		sinceIn = age
-	}
-	if sinceIn < threshold {
-		return activityStallDecision{}
-	}
-	return activityStallDecision{reason: "matched", sinceOut: sinceOut, sinceIn: sinceIn}
 }
 
 // pingRestartWatch closes the session with a *RestartError when no inbound

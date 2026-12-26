@@ -4,11 +4,13 @@ package session
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -413,129 +415,244 @@ func TestSniffL4(t *testing.T) {
 	}
 }
 
-// TestDecideActivityStall is the table-driven core test for the L4-aware
-// watchdog decision logic. Each case lays out the timestamp landscape that
-// dataActivityWatch would see at one tick and asserts the verdict — which
-// (if any) signal fires, and that the matched reason string is the most
-// specific one available (per-L4 wins over aggregate). Covers the exact
-// production failure mode that prompted this rework: TCP dead, UDP
-// trickling DNS responses, aggregate channel deceptively healthy.
-func TestDecideActivityStall(t *testing.T) {
+// ipv4Packet builds a minimal IPv4 packet to dst with the given L4 bytes.
+func ipv4Packet(proto uint8, dst [4]byte, l4 ...byte) []byte {
+	p := make([]byte, 20, 20+len(l4))
+	p[0], p[9] = 0x45, proto
+	copy(p[16:], dst[:])
+	return append(p, l4...)
+}
+
+// ipv6Packet is the IPv6 counterpart; only the first byte of dst matters here.
+func ipv6Packet(next, dst0 uint8, l4 ...byte) []byte {
+	p := make([]byte, 40, 40+len(l4))
+	p[0], p[6], p[24] = 0x60, next, dst0
+	return append(p, l4...)
+}
+
+const (
+	tcpFIN = 0x01
+	tcpSYN = 0x02
+	tcpRST = 0x04
+	tcpACK = 0x10
+)
+
+func tcpSegment(flags uint8, payload string) []byte {
+	h := make([]byte, 20)
+	h[12], h[13] = 5<<4, flags
+	return append(h, payload...)
+}
+
+func udpDatagram(dstPort uint16) []byte {
+	return []byte{0x9c, 0x40, uint8(dstPort >> 8), uint8(dstPort), 0, 12, 0, 0, 'd', 'a', 't', 'a'}
+}
+
+var (
+	testDst   = [4]byte{192, 0, 2, 1}
+	pktSYN    = ipv4Packet(6, testDst, tcpSegment(tcpSYN, "")...)
+	pktData   = ipv4Packet(6, testDst, tcpSegment(tcpACK, "GET /")...)
+	pktACK    = ipv4Packet(6, testDst, tcpSegment(tcpACK, "")...)
+	pktDNS    = ipv4Packet(17, testDst, udpDatagram(53)...)
+	pktSyslog = ipv4Packet(17, testDst, udpDatagram(514)...)
+	pktPing   = ipv4Packet(1, testDst, 8, 0, 0, 0)
+	pktOther  = []byte("not an IP packet")
+)
+
+func TestCallsForReply(t *testing.T) {
 	t.Parallel()
-	const threshold = 20 * time.Second
-	now := time.Unix(1_000_000, 0) // arbitrary fixed reference
-	ns := func(d time.Duration) int64 { return now.Add(-d).UnixNano() }
+	fragment := slices.Clone(pktSyslog)
+	fragment[7] = 1 // offset 8: what follows is not a UDP header
+	options := append([]byte{0x46, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1, 1, 1, 1, 1}, tcpSegment(tcpACK, "")...)
+	for name, tc := range map[string]struct {
+		pkt  []byte
+		want bool
+	}{
+		"TCP SYN":                 {pktSYN, true},
+		"TCP data":                {pktData, true},
+		"TCP FIN":                 {ipv4Packet(6, testDst, tcpSegment(tcpFIN|tcpACK, "")...), true},
+		"TCP bare ACK":            {pktACK, false},
+		"TCP bare ACK, IP option": {options, false},
+		"TCP RST":                 {ipv4Packet(6, testDst, tcpSegment(tcpRST|tcpACK, "")...), false},
+		"TCP truncated":           {pktSYN[:30], true},
+		"DNS query":               {pktDNS, true},
+		"other UDP":               {pktSyslog, false},
+		"UDP fragment":            {fragment, false},
+		"UDP truncated":           {pktDNS[:22], false},
+		"ICMP echo":               {pktPing, true},
+		"ICMP unreachable":        {ipv4Packet(1, testDst, 3, 3, 0, 0), false},
+		"multicast":               {ipv4Packet(2, [4]byte{224, 0, 0, 22}, 0x22, 0, 0, 0), false},
+		"broadcast DNS":           {ipv4Packet(17, [4]byte{255, 255, 255, 255}, udpDatagram(53)...), false},
+		"other protocol":          {ipv4Packet(47, testDst, 0, 0, 0, 0), true},
+		"IPv6 SYN":                {ipv6Packet(6, 0x20, tcpSegment(tcpSYN, "")...), true},
+		"IPv6 bare ACK":           {ipv6Packet(6, 0x20, tcpSegment(tcpACK, "")...), false},
+		"IPv6 DNS query":          {ipv6Packet(17, 0x20, udpDatagram(53)...), true},
+		"IPv6 echo":               {ipv6Packet(58, 0x20, 128, 0, 0, 0), true},
+		"IPv6 neighbour advert":   {ipv6Packet(58, 0xfe, 136, 0, 0, 0), false},
+		"IPv6 router solicit":     {ipv6Packet(58, 0xff, 133, 0, 0, 0), false},
+		"not IP":                  {pktOther, true},
+		"IPv4 truncated":          {pktSYN[:10], true},
+		"IPv6 truncated":          {ipv6Packet(6, 0x20)[:30], true},
+		"empty":                   {nil, true},
+	} {
+		if got := callsForReply(tc.pkt); got != tc.want {
+			t.Errorf("%s: callsForReply = %t, want %t", name, got, tc.want)
+		}
+	}
+}
+
+// TestActivityStall is the core test of the watchdog's rule. Each case is a
+// packet trace of a session; wantAt is the second it fires in when checked every
+// second, wantReason the signal. The real watch checks every 5s, so each trace is
+// also replayed with that step from every offset: it may fire up to maxDelay later.
+func TestActivityStall(t *testing.T) {
+	t.Parallel()
+	type packet struct {
+		at  float64 // seconds since session-up
+		in  bool
+		pkt []byte
+	}
+	out := func(pkt []byte, at ...float64) (ps []packet) {
+		for _, a := range at {
+			ps = append(ps, packet{at: a, pkt: pkt})
+		}
+		return ps
+	}
+	in := func(pkt []byte, at ...float64) []packet {
+		ps := out(pkt, at...)
+		for i := range ps {
+			ps[i].in = true
+		}
+		return ps
+	}
+	every := func(from, to, step float64) (at []float64) {
+		for a := from; a < to; a += step {
+			at = append(at, a)
+		}
+		return at
+	}
+	// One request per second, each answered and the answer ACKed.
+	browsing := func(from, to float64) []packet {
+		return slices.Concat(
+			out(pktData, every(from+0.1, to, 1)...),
+			in(pktData, every(from+0.2, to, 1)...),
+			out(pktACK, every(from+0.3, to, 1)...),
+		)
+	}
+	// Retransmits back off: 1s, 2s, 4s, ...
+	backoff := func(from float64) []float64 {
+		return []float64{from, from + 1, from + 3, from + 7, from + 15, from + 31, from + 63}
+	}
 
 	cases := []struct {
-		name string
-		// Aggregate
-		lastOut, lastIn time.Duration
-		// L4
-		lastTCPOut, lastTCPIn time.Duration
-		lastUDPOut, lastUDPIn time.Duration
-		// Session age — used as inbound floor when an L4 inbound has
-		// never been observed (lastIn == 0).
-		age time.Duration
-		// Pass -1 in any "last*" field to encode "never observed (0)".
-		// We translate -1 → 0 before calling decideActivityStall.
+		name       string
+		trace      [][]packet
+		threshold  int // seconds; default 20
 		wantReason string
+		wantAt     int
+		maxDelay   int // seconds; default 4
 	}{
+		// Healthy.
+		{name: "traffic both ways", trace: [][]packet{browsing(0, 100)}},
+		{name: "idle", trace: [][]packet{browsing(0, 5)}},
+		{name: "one packet without a reply after a quiet period", trace: [][]packet{out(pktPing, 60.9)}},
+		{name: "reply still in flight after a quiet period", trace: [][]packet{out(pktSYN, 60.9), in(pktSYN, 61.1)}},
+		{name: "our last ACK, then a new request just before the threshold", trace: [][]packet{browsing(0, 5), out(pktSYN, 23.9), in(pktSYN, 25.2)}},
+		{name: "one-way UDP next to live TCP", trace: [][]packet{browsing(0, 100), out(pktSyslog, every(0.5, 100, 1)...)}},
+		{name: "one-way UDP alone", trace: [][]packet{out(pktSyslog, every(0.5, 100, 1)...)}},
+		{name: "resolver gives up on a dead DNS server", trace: [][]packet{out(pktDNS, 60, 63, 66)}},
+		{name: "unanswered packets far apart", trace: [][]packet{out(pktPing, 10, 35, 60, 85)}},
+		{name: "one dead host among live ones", trace: [][]packet{browsing(0, 100), out(pktSYN, backoff(5)...)}},
+		{name: "TCP never answered, but not for long enough", trace: [][]packet{out(pktSYN, 0.5, 5, 10, 15), in(pktSYN, 20)}},
+
+		// Wedged.
 		{
-			name:       "healthy: aggregate fresh, no L4 signals",
-			lastOut:    1 * time.Second,
-			lastIn:     1 * time.Second,
-			lastTCPOut: -1, lastTCPIn: -1,
-			lastUDPOut: -1, lastUDPIn: -1,
-			age:        30 * time.Second,
-			wantReason: "",
-		},
-		{
-			name:       "idle: nobody sent anything recently",
-			lastOut:    60 * time.Second,
-			lastIn:     60 * time.Second,
-			lastTCPOut: -1, lastTCPIn: -1,
-			lastUDPOut: -1, lastUDPIn: -1,
-			age:        90 * time.Second,
-			wantReason: "",
-		},
-		{
-			// The 2026-05-15 failure mode: server selectively
-			// drops TCP, occasional UDP reply keeps aggregate
-			// fresh — without L4 awareness this would never
-			// fire.
+			// The 2026-05-15 failure mode: the server drops TCP, occasional DNS
+			// replies keep the aggregate fresh.
 			name:       "tcp dead, udp alive masks aggregate",
-			lastOut:    1 * time.Second,
-			lastIn:     2 * time.Second,
-			lastTCPOut: 1 * time.Second, lastTCPIn: 30 * time.Second,
-			lastUDPOut: 5 * time.Second, lastUDPIn: 2 * time.Second,
-			age:        90 * time.Second,
-			wantReason: "tcp",
+			trace:      [][]packet{browsing(0, 5), out(pktData, every(5.5, 100, 0.5)...), out(pktDNS, 8, 18, 24), in(pktDNS, 8.1, 18.1, 24.1)},
+			wantReason: "tcp", wantAt: 26,
 		},
 		{
-			name:       "udp dead, tcp alive",
-			lastOut:    1 * time.Second,
-			lastIn:     2 * time.Second,
-			lastTCPOut: 1 * time.Second, lastTCPIn: 2 * time.Second,
-			lastUDPOut: 1 * time.Second, lastUDPIn: 30 * time.Second,
-			age:        90 * time.Second,
-			wantReason: "udp",
+			name:       "dns dead, tcp alive",
+			trace:      [][]packet{browsing(0, 100), out(pktDNS, every(5.5, 100, 3)...)},
+			wantReason: "udp", wantAt: 26,
 		},
 		{
-			name:       "aggregate-only stall (no L4 timestamps yet)",
-			lastOut:    1 * time.Second,
-			lastIn:     30 * time.Second,
-			lastTCPOut: -1, lastTCPIn: -1,
-			lastUDPOut: -1, lastUDPIn: -1,
-			age:        90 * time.Second,
-			wantReason: "aggregate",
+			name:       "aggregate-only stall (unknown packets)",
+			trace:      [][]packet{in(pktOther, 5), out(pktOther, every(5.5, 100, 1)...)},
+			wantReason: "aggregate", wantAt: 26,
 		},
 		{
-			// Session is sending TCP but has never received any TCP
-			// at all. Age past threshold ⇒ definitely stuck.
-			name:    "tcp never received and age past threshold",
-			lastOut: -1, lastIn: -1,
-			lastTCPOut: 1 * time.Second, lastTCPIn: -1,
-			lastUDPOut: -1, lastUDPIn: -1,
-			age:        90 * time.Second,
-			wantReason: "tcp",
+			name:       "tcp never received",
+			trace:      [][]packet{out(pktSYN, every(0.5, 100, 1)...)},
+			wantReason: "tcp", wantAt: 21,
 		},
 		{
-			// Same as above but session is still young — sinceIn
-			// (= age) hasn't reached the threshold yet, so we wait.
-			name:    "tcp never received but still within threshold age",
-			lastOut: -1, lastIn: -1,
-			lastTCPOut: 1 * time.Second, lastTCPIn: -1,
-			lastUDPOut: -1, lastUDPIn: -1,
-			age:        5 * time.Second,
-			wantReason: "",
+			name:       "single connection retransmitting with backoff",
+			trace:      [][]packet{browsing(0, 5), out(pktSYN, backoff(5.5)...)},
+			wantReason: "tcp", wantAt: 26,
 		},
 		{
-			// Outbound is stale: user stopped sending. Even if
-			// inbound is silent we don't fire — they're idle.
-			name:    "user idle on tcp, inbound stale",
-			lastOut: -1, lastIn: -1,
-			lastTCPOut: 60 * time.Second, lastTCPIn: 60 * time.Second,
-			lastUDPOut: -1, lastUDPIn: -1,
-			age:        120 * time.Second,
-			wantReason: "",
+			// A check can fall between two retransmits, now over half the
+			// threshold apart, and has to wait for the next one.
+			name:       "single connection retransmitting with backoff, steady threshold",
+			trace:      [][]packet{browsing(0, 5), out(pktSYN, backoff(5.5)...)},
+			threshold:  60,
+			wantReason: "tcp", wantAt: 66, maxDelay: 8,
+		},
+		{
+			// Counted from the first packet nobody answered, not from the end of
+			// the last conversation.
+			name:       "died while idle",
+			trace:      [][]packet{browsing(0, 5), out(pktData, every(60.5, 100, 1)...)},
+			wantReason: "tcp", wantAt: 81,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			encode := func(d time.Duration) int64 {
-				if d < 0 {
-					return 0
+			t.Parallel()
+			threshold := time.Duration(cmp.Or(tc.threshold, 20)) * time.Second
+			trace := slices.Concat(tc.trace...)
+			slices.SortStableFunc(trace, func(a, b packet) int { return cmp.Compare(a.at, b.at) })
+
+			// replay checks at offset, offset+step, ... and returns the second
+			// the watchdog fires in, 0 if it does not.
+			replay := func(offset, step int) (sec int, reason string) {
+				start := time.Unix(1_000_000, 0)
+				s := &Session{}
+				s.lastDataInbound.Store(start.UnixNano()) // as after Dial
+				s.stallThreshold.Store(int64(threshold))
+				next := 0
+				for sec := offset; sec <= 100; sec += step {
+					for ; next < len(trace) && trace[next].at <= float64(sec); next++ {
+						p := trace[next]
+						at := start.Add(time.Duration(p.at * float64(time.Second)))
+						if p.in {
+							s.noteDataInbound(p.pkt, at)
+						} else {
+							s.noteUserOutbound(p.pkt, at)
+						}
+					}
+					if got := s.activityStall(start.Add(time.Duration(sec)*time.Second), threshold); got.reason != "" {
+						return sec, got.reason
+					}
 				}
-				return ns(d)
+				return 0, ""
 			}
-			got := decideActivityStall(now, tc.age, threshold,
-				encode(tc.lastOut), encode(tc.lastIn),
-				encode(tc.lastTCPOut), encode(tc.lastTCPIn),
-				encode(tc.lastUDPOut), encode(tc.lastUDPIn),
-			)
-			if got.reason != tc.wantReason {
-				t.Fatalf("reason = %q, want %q (sinceOut=%v sinceIn=%v)",
-					got.reason, tc.wantReason, got.sinceOut, got.sinceIn)
+
+			if sec, reason := replay(1, 1); sec != tc.wantAt || reason != tc.wantReason {
+				t.Fatalf("fired at %ds with %q, want %ds with %q", sec, reason, tc.wantAt, tc.wantReason)
+			}
+			if tc.wantReason == "" {
+				return // checking less often cannot make it fire
+			}
+			step := int(dataActivityCheckPeriod / time.Second)
+			latest := tc.wantAt + cmp.Or(tc.maxDelay, step-1)
+			for offset := 1; offset <= step; offset++ {
+				if sec, reason := replay(offset, step); sec < tc.wantAt || sec > latest || reason != tc.wantReason {
+					t.Errorf("checking every %ds from %ds: fired at %ds with %q, want %d-%ds with %q",
+						step, offset, sec, reason, tc.wantAt, latest, tc.wantReason)
+				}
 			}
 		})
 	}

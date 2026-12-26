@@ -351,13 +351,22 @@ internal/session         Orchestrator. Goroutines per active session
    link stall, server data-path glitch, an intermediate device dropping user
    traffic) leave PINGs flowing while real bytes are dropped —
    `pingRestartWatch` never fires and the user must restart manually.
-   `session.dataActivityWatch` is the second-tier watchdog: it tracks
-   `lastDataInbound` (non-PING, set in `handleDataIn`) and `lastUserOutbound`
-   (set in `Session.WriteCtx`, NOT `keepaliveLoop` which goes direct to
-   `transport.WritePacket`). When the user is sending (`sinceOut <
-   threshold`) but no real data arrived in `DataActivityStuckThreshold`
-   (steady 60s), it fires `RestartError` like pingRestartWatch, surfacing
-   through `Read`/`Write` for AutoReconnect.
+   `session.dataActivityWatch` is the second-tier watchdog: it fires
+   `RestartError` like pingRestartWatch when packets that **call for a reply**
+   have gone without any non-PING inbound for `DataActivityStuckThreshold`
+   (steady 60s) and the user is still sending them (the last one less than half
+   the threshold ago). `Session.WriteCtx` feeds it through `noteUserOutbound`,
+   `handleDataIn` through `noteDataInbound`; `keepaliveLoop` bypasses it (goes
+   direct to `transport.WritePacket`).
+   **Measure the wait from the first unanswered packet (`replyWait`), never from
+   the last inbound one.** The latter restarted healthy sessions: after a quiet
+   minute a single packet without a reply yet was enough. And count only what
+   `callsForReply`: the last bare ACK of a TCP conversation is never answered,
+   and one-way UDP (syslog, metrics) next to a perfectly good tunnel drove
+   openvpn2socks to its surrender exit within a minute. That is why DNS queries
+   are the only UDP that counts; the price is that a wedge of a tunnel carrying
+   nothing but QUIC/VoIP/WireGuard goes unnoticed here. Known limit: a dead host
+   that is the only TCP destination in use looks exactly like dead TCP.
    **Adaptive two-phase threshold:** for the first `DataActivityFastWindow`
    (2min) after session-up it uses the tighter `DataActivityWarmupFast`
    (10s) / `DataActivityStuckThresholdFast` (20s) pair, then relaxes to
@@ -374,18 +383,12 @@ internal/session         Orchestrator. Goroutines per active session
    **L4-aware — `aggregate` alone is not enough.** Aggregate `lastDataInbound`
    is fed by ANY non-PING inbound regardless of L4 family. 2026-05-15
    19:51-19:55: ~4s post-reconnect the server selectively dropped all TCP
-   responses while UDP DNS replies dribbled in ~once a minute, so `sinceIn`
-   reset on every DNS reply, the watchdog never tripped, and the tunnel sat
-   wedged ~4min. So `Session` also tracks `lastDataInbound{TCP,UDP}` /
-   `lastUserOutbound{TCP,UDP}`, populated from `sniffL4` in `handleDataIn`
-   and `Session.WriteCtx`. The pure `decideActivityStall` checks all three
-   pairs and fires on first match — per-L4 wins over aggregate so the log
-   records the most specific cause (`signal=tcp/udp/aggregate`). When an L4
-   inbound was never observed (fresh session that only sent TCP) it uses
-   session `age` as the inbound floor, so a never-replied TCP flow trips the
-   watchdog instead of hiding behind a zero timestamp; the aggregate channel
-   deliberately does NOT use that floor (it required both sides observed
-   once, kept for test stability). `sniffL4` mirrors go-tun2net's inbound
+   responses while UDP DNS replies dribbled in ~once a minute, so the wait
+   ended on every DNS reply, the watchdog never tripped, and the tunnel sat
+   wedged ~4min. So there is a `replyWait` per L4 (`waitTCP`, `waitUDP`) next to
+   the aggregate `waitAny`. `activityStall` checks all three and fires on first
+   match — per-L4 wins over aggregate so the log records the most specific cause
+   (`signal=tcp/udp/aggregate`). `sniffL4` mirrors go-tun2net's inbound
    L4 demux, kept private to session so the watchdog doesn't drag a
    netstack/gVisor dep into the core library. Thresholds
    are Config-tunable (sub-second in tests). Don't unify with
